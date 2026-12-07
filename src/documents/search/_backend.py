@@ -324,7 +324,10 @@ class WriteBatch:
         Args:
             ids: Primary keys of Document instances to index
         """
+        from django.db.models import Prefetch
+
         from documents.models import Document
+        from documents.models import TextCorrection
         from documents.versioning import annotate_effective_content
         from documents.versioning import root_document_ids
 
@@ -341,6 +344,14 @@ class WriteBatch:
                 "custom_fields__field",
                 "barcodes",
                 "versions__barcodes",
+                Prefetch(
+                    "text_corrections",
+                    queryset=TextCorrection.objects.select_related("author")
+                    .prefetch_related(
+                        "entries",
+                    )
+                    .order_by("-created", "-id"),
+                ),
             ),
         )
         for document, grant in _DocumentViewerStream(queryset, chunk_size=1000):
@@ -525,18 +536,22 @@ class TantivyBackend:
     ) -> tantivy.Document:
         """Build a tantivy Document from a Django Document instance.
 
-        A root document is indexed with its effective content, i.e. the newest
-        version's OCR text, so it is never indexed with its own outdated text.
+        A root document is indexed with its effective text: the newest
+        version's OCR content layered with the currently valid, user-confirmed
+        text corrections (see documents.text_corrections), so it is never
+        indexed with outdated machine text or a conflicted stale correction.
         Annotate the queryset with ``annotate_effective_content`` when indexing
-        more than a couple of documents, to resolve that without a query each.
+        more than a couple of documents, to resolve the version content without
+        a query each.
         """
         from documents.models import Document
         from documents.permissions import get_permission_grantees
+        from documents.text_corrections import get_effective_text
 
         # Every searchable string is normalized on the way in, and every
         # query string on the way out (_parse_query), so the two agree on
         # how a composed character is spelled. See normalize_search_text.
-        content = normalize_search_text(document.get_effective_content() or "")
+        content = normalize_search_text(get_effective_text(document))
         title = normalize_search_text(document.title)
 
         doc = tantivy.Document()

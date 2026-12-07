@@ -944,6 +944,46 @@ to 30 days. Until the file is actually deleted (e.g. the trash is emptied), all 
 Additionally you may configure a directory where deleted files are moved to when the trash is emptied with [`PAPERLESS_EMPTY_TRASH_DIR`](configuration.md#PAPERLESS_EMPTY_TRASH_DIR).
 Note that the empty trash directory only stores the original file, the archive file and all database information is permanently removed once a document is fully deleted.
 
+## Text corrections {#text-corrections}
+
+OCR and other text extraction is never perfect, and reprocessing a document
+produces a brand-new extraction that can move paragraphs or change wording.
+The **text correction layer** lets a user confirm corrections to key
+paragraphs on a single document without overwriting the machine extraction:
+
+- `Document.content` always stores the current machine-extracted text.
+  Reprocessing updates that field exactly as before; corrections never rewrite
+  it.
+- Every confirmed correction record stores the **source extraction version**
+  it was made against (a SHA-256 fingerprint of the machine text), the
+  **correction scope** (the exact original paragraph/span anchor, its recorded
+  position and the replacement text) and the **author** who confirmed it.
+- The document detail `content` and the full-text search index use the
+  **effective text**: the current machine text with the still-valid confirmed
+  scopes replaced.
+- After reprocessing, each scope is matched against the new extraction. A
+  paragraph found at another position is reported as `moved`; changed wording
+  is `changed`; a missing paragraph is `missing`. When any scope is not
+  matched at its recorded position the correction is in `conflict` state and
+  its stale replacement is **withheld** — old corrections are never silently
+  re-applied. The conflict is visible in the API (`resolution_status`,
+  `conflict_count` and per-scope `match_state`) and on the document as
+  `text_correction.status`.
+- Re-confirming creates a new correction revision pinned to the new extraction
+  (the moved scopes are re-anchored automatically when the paragraph text is
+  unchanged); the previous revision is marked `superseded` but kept as history
+  with its original source version and author. Scopes that changed or
+  disappeared must be reviewed and resubmitted.
+- Deleting a document removes its correction records (the foreign key is
+  cascaded); users without view permission on the document cannot read the
+  correction history, and users without change permission cannot create,
+  re-confirm or delete corrections.
+
+The layer is managed through the API (see [REST API](api.md#text-corrections))
+and the Django admin (**Documents → Text corrections**). Each document keeps
+an ordered history of correction revisions; only the newest non-superseded
+revision contributes to the effective text.
+
 ## Best practices {#basic-searching}
 
 Paperless offers a couple tools that help you organize your document

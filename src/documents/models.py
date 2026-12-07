@@ -1052,6 +1052,180 @@ class Note(SoftDeleteModel):
         return self.note
 
 
+class TextCorrectionStatus(models.TextChoices):
+    ACTIVE = ("active", _("Active"))
+    CONFLICT = ("conflict", _("Needs reconfirmation"))
+    SUPERSEDED = ("superseded", _("Superseded"))
+
+
+class TextCorrectionScopeState(models.TextChoices):
+    MATCHED = ("matched", _("Scope matches the current extraction"))
+    MOVED = ("moved", _("Scope paragraph moved"))
+    CHANGED = ("changed", _("Scope text changed"))
+    MISSING = ("missing", _("Scope no longer present"))
+
+
+class TextCorrection(models.Model):
+    """
+    A user-confirmed revision of the text correction layer for one document.
+
+    A record pins the machine extraction version it was confirmed against
+    (``source_hash`` of ``Document.content``), the corrected scopes
+    (``TextCorrectionEntry`` rows) and the author who confirmed them.
+
+    Reprocessing never touches these rows and never rewrites
+    ``Document.content`` through them: the machine text stays the source of
+    truth for the extraction, while display and search resolve the effective
+    text through :mod:`documents.text_corrections`. When the pinned source
+    no longer matches the current extraction, the current record becomes
+    ``conflict`` and its stale replacements are withheld until the user
+    re-confirms against the new extraction (which creates a new record and
+    supersedes this one, preserving the history).
+    """
+
+    document = models.ForeignKey(
+        Document,
+        related_name="text_corrections",
+        on_delete=models.CASCADE,
+        verbose_name=_("document"),
+    )
+
+    author = models.ForeignKey(
+        User,
+        blank=True,
+        null=True,
+        related_name="text_corrections",
+        on_delete=models.SET_NULL,
+        verbose_name=_("author"),
+    )
+
+    source_hash = models.CharField(
+        _("source extraction checksum"),
+        max_length=64,
+        db_index=True,
+        help_text=_(
+            "SHA-256 of the machine-extracted text this correction was "
+            "confirmed against.",
+        ),
+    )
+
+    source_label = models.CharField(
+        _("source extraction label"),
+        max_length=128,
+        blank=True,
+        default="",
+        help_text=_("Optional label identifying the extraction run/version."),
+    )
+
+    status = models.CharField(
+        _("status"),
+        max_length=16,
+        choices=TextCorrectionStatus.choices,
+        default=TextCorrectionStatus.ACTIVE,
+        db_index=True,
+    )
+
+    note = models.CharField(
+        _("note"),
+        max_length=255,
+        blank=True,
+        default="",
+    )
+
+    created = models.DateTimeField(
+        _("created"),
+        auto_now_add=True,
+        db_index=True,
+    )
+
+    updated = models.DateTimeField(
+        _("updated"),
+        auto_now=True,
+    )
+
+    class Meta:
+        ordering = ("-created", "-id")
+        verbose_name = _("text correction")
+        verbose_name_plural = _("text corrections")
+        indexes = [
+            models.Index(fields=["document", "status"]),
+        ]
+
+    def __str__(self) -> str:
+        return (
+            f"TextCorrection #{self.pk} for document {self.document_id} ({self.status})"
+        )
+
+
+class TextCorrectionEntry(models.Model):
+    """
+    One corrected scope (a paragraph/span of the source extraction) inside a
+    :class:`TextCorrection`.
+
+    ``anchor_text`` is the exact source scope the user corrected;
+    ``corrected_text`` is the confirmed replacement. The recorded offsets and
+    paragraph ordinal locate the scope in the pinned source version and are
+    used to detect moves/conflicts after reprocessing.
+    """
+
+    correction = models.ForeignKey(
+        TextCorrection,
+        related_name="entries",
+        on_delete=models.CASCADE,
+        verbose_name=_("correction"),
+    )
+
+    order = models.PositiveIntegerField(
+        _("order"),
+        default=0,
+    )
+
+    anchor_text = models.TextField(
+        _("source scope text"),
+        help_text=_(
+            "Exact paragraph or span in the source extraction being corrected.",
+        ),
+    )
+
+    corrected_text = models.TextField(
+        _("corrected text"),
+        help_text=_("The user-confirmed replacement for the scope."),
+    )
+
+    source_start = models.IntegerField(
+        _("source start offset"),
+        null=True,
+        blank=True,
+    )
+
+    source_end = models.IntegerField(
+        _("source end offset"),
+        null=True,
+        blank=True,
+    )
+
+    source_paragraph_index = models.PositiveIntegerField(
+        _("source paragraph index"),
+        null=True,
+        blank=True,
+    )
+
+    match_state = models.CharField(
+        _("match state"),
+        max_length=16,
+        choices=TextCorrectionScopeState.choices,
+        default=TextCorrectionScopeState.MATCHED,
+    )
+
+    class Meta:
+        ordering = ("order", "id")
+        verbose_name = _("text correction scope")
+        verbose_name_plural = _("text correction scopes")
+
+    def __str__(self) -> str:
+        return f"TextCorrectionEntry #{self.pk} of correction {self.correction_id}"
+
+
 class DocumentBarcode(models.Model):
     """
     A barcode found in a document during consumption, kept so its content

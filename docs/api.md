@@ -334,6 +334,67 @@ The following methods are supported:
       to add with empty values.
     - `"remove_custom_fields": [CUSTOM_FIELD_ID]`: custom field ids to remove from the document.
 
+#### Text corrections {#text-corrections}
+
+The text correction layer keeps user-confirmed fixes to OCR/extracted text
+separate from the machine text (`Document.content`), which reprocessing keeps
+updating. The document `content` field returned by `GET /api/documents/{id}/`
+and the search index always use the **effective text** (machine text plus the
+currently valid corrections). Each correction is a revision that records the
+source extraction version (`source_hash`, SHA-256 of the machine text it was
+made against), its scopes (the exact `anchor_text` paragraph/span and the
+`corrected_text` replacement, with recorded offsets/paragraph position) and
+the `author`.
+
+- `GET /api/documents/{id}/text_corrections/` — list the correction history
+  (newest first). Requires `documents.view_document` globally or view
+  permission on the document (owner, superuser or guardian grant). Each record
+  includes `resolution_status` (`active` / `conflict` / `superseded`),
+  `conflict_count` and per-scope live `match_state` (`matched` / `moved` /
+  `changed` / `missing`) plus the current span/paragraph when located.
+- `POST /api/documents/{id}/text_corrections/` — confirm a new correction
+  revision against the document's current machine text. Requires
+  `documents.change_document` (or change permission on the document). The
+  server anchors every scope in the current text (an ambiguous anchor needs
+  `anchor_start`); an unknown anchor returns `400`. The previous current
+  revision is marked `superseded` but retained as history, and the search
+  index is rebuilt:
+
+  ```json
+  {
+    "note": "Fix OCR total",
+    "entries": [
+      {
+        "order": 0,
+        "anchor_text": "Total amount due: $120.00",
+        "corrected_text": "Total amount due: $1,200.00 (one thousand two hundred dollars)"
+      }
+    ]
+  }
+  ```
+
+- `GET /api/documents/{id}/text_corrections/{correction_id}/` — retrieve one
+  revision with its live reconciliation state.
+- `DELETE /api/documents/{id}/text_corrections/{correction_id}/` — delete a
+  revision and its scopes (requires change permission); the index is rebuilt.
+- `POST /api/documents/{id}/text_corrections/{correction_id}/reconfirm/` —
+  re-confirm after reprocessing. With no body, the existing scopes are
+  re-anchored to the new extraction (a verbatim moved paragraph is accepted at
+  its new position) and a new revision pinned to the current source hash is
+  created, superseding the old one. If a scope changed or disappeared the
+  request returns `400` with `unresolved` scopes; submit revised scopes via
+  `POST .../text_corrections/` instead. An optional `{"entries": [...]}` body
+  validates replacement scopes against the current text first.
+
+When a reprocessed extraction moves or changes a corrected scope, the current
+revision becomes `conflict` and its stale replacement is withheld from the
+effective text and index until re-confirmation — old corrections are never
+silently re-applied. The document serializer also exposes a compact
+`text_correction` summary (`id`, `status`, `source_hash_prefix`, `author_id`,
+`entry_count`, `conflict_count`, `conflict_scopes`), and deleting the document
+cascades to all its correction records. The full request/response schema is
+available in the [API viewer](schema/view/).
+
 #### Document-editing operations
 
 Beginning with version 10+, the API supports individual endpoints for document-editing operations (`merge`, `rotate`, `edit_pdf`, etc), thus their documentation can be found in the API spec / viewer. Legacy document-editing methods via `/api/documents/bulk_edit/` are still supported for compatibility, are deprecated and clients should migrate to the individual endpoints before they are removed in a future version.

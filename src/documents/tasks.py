@@ -490,6 +490,13 @@ def update_document_content_maybe_archive_file(
                     shutil.move(thumbnail, document.thumbnail_path)
 
             document.refresh_from_db()
+            # The machine text has been replaced by a fresh extraction.
+            # Re-evaluate the user-confirmed correction layer against the new
+            # text so moved/changed scopes are flagged conflict and their stale
+            # replacements withheld before the index is rebuilt below.
+            from documents.text_corrections import reconcile_document_corrections
+
+            reconcile_document_corrections(document)
             logger.info(
                 f"Updating index for document {document_id} ({document.archive_checksum})",
             )

@@ -169,6 +169,7 @@ from documents.models import ShareLink
 from documents.models import ShareLinkBundle
 from documents.models import StoragePath
 from documents.models import Tag
+from documents.models import TextCorrection
 from documents.models import UiSettings
 from documents.models import Workflow
 from documents.models import WorkflowAction
@@ -240,6 +241,9 @@ from documents.serialisers import TagSerializer
 from documents.serialisers import TaskSerializerV9
 from documents.serialisers import TaskSerializerV10
 from documents.serialisers import TaskSummarySerializer
+from documents.serialisers import TextCorrectionCreateSerializer
+from documents.serialisers import TextCorrectionScopeInputSerializer
+from documents.serialisers import TextCorrectionSerializer
 from documents.serialisers import TrashSerializer
 from documents.serialisers import UiSettingsViewSerializer
 from documents.serialisers import WorkflowActionSerializer
@@ -253,6 +257,12 @@ from documents.tasks import llmindex_index
 from documents.tasks import sanity_check
 from documents.tasks import train_classifier
 from documents.tasks import update_document_parent_tags
+from documents.text_corrections import CorrectionConflictError
+from documents.text_corrections import CorrectionValidationError
+from documents.text_corrections import create_correction
+from documents.text_corrections import delete_correction
+from documents.text_corrections import reconfirm_correction
+from documents.text_corrections import reindex_document
 from documents.utils import get_boolean
 from documents.versioning import VersionResolutionError
 from documents.versioning import annotate_effective_content
@@ -1209,6 +1219,15 @@ class DocumentViewSet(
             ),
             # NotesSerializer nests the author, this avoids query per note
             Prefetch("notes", queryset=Note.objects.select_related("user")),
+            # The document serializer embeds the current correction summary and
+            # resolves effective content; prefetch the whole history with scopes
+            # and author so list/retrieve stay query-count stable.
+            Prefetch(
+                "text_corrections",
+                queryset=TextCorrection.objects.select_related("author")
+                .prefetch_related("entries")
+                .order_by("-created", "-id"),
+            ),
         ]
         if self._needs_effective_content_prefetch():
             prefetches.append(latest_version_content_prefetch())
@@ -2005,6 +2024,300 @@ class DocumentViewSet(
             {
                 "error": "error",
             },
+        )
+
+    def _get_text_correction_document(self, pk: int | str) -> Document:
+        # Correction history is gated by the parent document's visibility, and
+        # document versions are authorized by their root like elsewhere.
+        document = (
+            Document.objects.select_related("owner", "root_document__owner")
+            .only(
+                "pk",
+                "content",
+                "owner__id",
+                "owner__username",
+                "root_document__id",
+                "root_document__owner__id",
+            )
+            .filter(pk=pk)
+            .first()
+        )
+        if document is None:
+            raise Http404("Document not found")
+        return document
+
+    def _require_correction_permission(
+        self,
+        request: Request,
+        document: Document,
+        perm: str,
+    ) -> None:
+        # Same authorization union as the document API: the global model
+        # permission (e.g. a role granted view/change on all documents), or
+        # ownership / superuser / guardian object grants via the owner-aware
+        # check. The action-level permission class is IsAuthenticated only so
+        # this nested resource can apply the document-aware rule itself.
+        has_global_perm = request.user.has_perm(f"documents.{perm}")
+        has_object_perm = has_perms_owner_aware(request.user, perm, document)
+        if not (has_global_perm or has_object_perm):
+            action = "view" if perm == "view_document" else "change"
+            raise PermissionDenied(
+                _(
+                    "You do not have permission to %(action)s text corrections "
+                    "for this document.",
+                )
+                % {"action": action},
+            )
+
+    def _correction_context(self, document: Document) -> dict[str, Any]:
+        return {
+            **self.get_serializer_context(),
+            "machine_text": document.content or "",
+        }
+
+    def _log_correction_change(
+        self,
+        document: Document,
+        *,
+        action: str,
+        correction_id: int | None,
+    ) -> None:
+        if not settings.AUDIT_LOG_ENABLED:
+            return
+        LogEntry.objects.log_create(
+            instance=document,
+            changes={"text_correction": [action, correction_id]},
+            additional_data={"reason": "Text correction layer update"},
+            action=LogEntry.Action.UPDATE,
+        )
+
+    @extend_schema(
+        operation_id="documents_text_corrections_list",
+        methods=["GET"],
+        summary="List the correction history for a document",
+    )
+    @extend_schema(
+        operation_id="documents_text_corrections_create",
+        methods=["POST"],
+        summary="Confirm a text correction against the current extraction",
+        request=TextCorrectionCreateSerializer,
+        responses={201: TextCorrectionSerializer},
+    )
+    @action(
+        methods=["get", "post"],
+        detail=True,
+        url_path="text_corrections",
+        permission_classes=[IsAuthenticated],
+        pagination_class=None,
+        filter_backends=[],
+    )
+    def text_corrections(self, request: Request, pk: int | None = None) -> Response:
+        """
+        List the correction history for a document (GET) or confirm a new
+        correction revision against the current machine text (POST).
+
+        Every response carries the live reconciliation state of each scope
+        (matched / moved / changed / missing) against the document's current
+        extraction. Reading requires view permission on the document; creating
+        requires change permission (ownership or guardian grant included).
+        """
+        document = self._get_text_correction_document(pk)
+        self._require_correction_permission(request, document, "view_document")
+
+        if request.method == "GET":
+            corrections = (
+                TextCorrection.objects.filter(document=document)
+                .select_related("author")
+                .prefetch_related("entries")
+                .order_by("-created", "-id")
+            )
+            serializer = TextCorrectionSerializer(
+                corrections,
+                many=True,
+                context=self._correction_context(document),
+            )
+            return Response(serializer.data)
+
+        self._require_correction_permission(request, document, "change_document")
+
+        serializer = TextCorrectionCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            correction = create_correction(
+                document,
+                serializer.validated_data["entries"],
+                author=request.user,
+                note=serializer.validated_data.get("note", ""),
+                source_label=serializer.validated_data.get("source_label", ""),
+            )
+        except CorrectionValidationError as exc:
+            raise ValidationError(exc.errors) from exc
+
+        Document.objects.filter(pk=document.pk).update(modified=timezone.now())
+        reindex_document(document)
+        self._log_correction_change(
+            document,
+            action="created",
+            correction_id=correction.pk,
+        )
+
+        return Response(
+            TextCorrectionSerializer(
+                correction,
+                context=self._correction_context(document),
+            ).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @extend_schema(
+        operation_id="documents_text_correction_retrieve",
+        methods=["GET"],
+        summary="Retrieve one text correction revision",
+        responses=TextCorrectionSerializer,
+    )
+    @extend_schema(
+        operation_id="documents_text_correction_delete",
+        methods=["DELETE"],
+        summary="Delete a text correction revision",
+    )
+    @action(
+        methods=["get", "delete"],
+        detail=True,
+        url_path=r"text_corrections/(?P<correction_id>[0-9]+)",
+        permission_classes=[IsAuthenticated],
+        pagination_class=None,
+        filter_backends=[],
+    )
+    def text_correction_detail(
+        self,
+        request: Request,
+        pk: int | None = None,
+        correction_id: int | None = None,
+    ) -> Response:
+        """Retrieve one correction revision (GET) or delete it (DELETE)."""
+        document = self._get_text_correction_document(pk)
+        self._require_correction_permission(request, document, "view_document")
+
+        correction = (
+            TextCorrection.objects.select_related("author")
+            .prefetch_related("entries")
+            .filter(pk=correction_id, document=document)
+            .first()
+        )
+        if correction is None:
+            raise Http404("Text correction not found")
+
+        if request.method == "GET":
+            return Response(
+                TextCorrectionSerializer(
+                    correction,
+                    context=self._correction_context(document),
+                ).data,
+            )
+
+        self._require_correction_permission(request, document, "change_document")
+        correction_pk = correction.pk
+        delete_correction(correction)
+        Document.objects.filter(pk=document.pk).update(modified=timezone.now())
+        reindex_document(document)
+        self._log_correction_change(
+            document,
+            action="deleted",
+            correction_id=correction_pk,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(
+        operation_id="documents_text_correction_reconfirm",
+        methods=["POST"],
+        summary="Re-confirm a correction after reprocessing",
+        responses={201: TextCorrectionSerializer},
+    )
+    @action(
+        methods=["post"],
+        detail=True,
+        url_path=r"text_corrections/(?P<correction_id>[0-9]+)/reconfirm",
+        permission_classes=[IsAuthenticated],
+        pagination_class=None,
+        filter_backends=[],
+    )
+    def text_correction_reconfirm(
+        self,
+        request: Request,
+        pk: int | None = None,
+        correction_id: int | None = None,
+    ) -> Response:
+        """
+        Re-confirm a correction after reprocessing.
+
+        With no ``entries`` payload the existing scopes are re-anchored to the
+        current extraction (a verbatim moved paragraph is accepted at its new
+        position). If any scope changed or disappeared, the request fails with
+        the unresolved scopes and the user must submit revised scopes via the
+        collection endpoint. Re-confirmation creates a new revision pinned to
+        the current source hash and supersedes the old record.
+        """
+        document = self._get_text_correction_document(pk)
+        self._require_correction_permission(request, document, "change_document")
+
+        correction = (
+            TextCorrection.objects.select_related("author")
+            .prefetch_related("entries")
+            .filter(pk=correction_id, document=document)
+            .first()
+        )
+        if correction is None:
+            raise Http404("Text correction not found")
+
+        entries = None
+        if isinstance(request.data, dict) and "entries" in request.data:
+            entries_serializer = TextCorrectionScopeInputSerializer(
+                data=request.data["entries"],
+                many=True,
+            )
+            entries_serializer.is_valid(raise_exception=True)
+            entries = entries_serializer.validated_data
+
+        note = None
+        if isinstance(request.data, dict) and "note" in request.data:
+            note = request.data.get("note") or ""
+
+        try:
+            new_correction = reconfirm_correction(
+                correction,
+                author=request.user,
+                entries=entries,
+                note=note,
+            )
+        except CorrectionConflictError as exc:
+            raise ValidationError(
+                {
+                    "entries": [
+                        (
+                            "Some corrected scopes no longer match the new "
+                            "extraction; review and resubmit them."
+                        ),
+                    ],
+                    "unresolved": exc.unresolved,
+                },
+            ) from exc
+        except CorrectionValidationError as exc:
+            raise ValidationError(exc.errors) from exc
+
+        Document.objects.filter(pk=document.pk).update(modified=timezone.now())
+        reindex_document(document)
+        self._log_correction_change(
+            document,
+            action="reconfirmed",
+            correction_id=new_correction.pk,
+        )
+
+        return Response(
+            TextCorrectionSerializer(
+                new_correction,
+                context=self._correction_context(document),
+            ).data,
+            status=status.HTTP_201_CREATED,
         )
 
     @action(methods=["get"], detail=True, filter_backends=[])

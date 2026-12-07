@@ -15,6 +15,8 @@ from documents.models import ShareLink
 from documents.models import ShareLinkBundle
 from documents.models import StoragePath
 from documents.models import Tag
+from documents.models import TextCorrection
+from documents.models import TextCorrectionEntry
 from documents.tasks import update_document_parent_tags
 
 if settings.AUDIT_LOG_ENABLED:
@@ -184,6 +186,55 @@ class NotesAdmin(GuardedModelAdmin):
         )
 
 
+class TextCorrectionEntryInline(admin.TabularInline):
+    model = TextCorrectionEntry
+    extra = 0
+    readonly_fields = (
+        "order",
+        "anchor_text",
+        "corrected_text",
+        "source_start",
+        "source_end",
+        "source_paragraph_index",
+        "match_state",
+    )
+    can_delete = False
+    show_change_link = True
+
+
+class TextCorrectionAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "document",
+        "author",
+        "status",
+        "source_hash_short",
+        "created",
+    )
+    list_filter = ("status", "created")
+    list_display_links = ("id",)
+    raw_id_fields = ("document", "author")
+    search_fields = ("document__title", "source_hash", "note", "author__username")
+    readonly_fields = (
+        "document",
+        "author",
+        "source_hash",
+        "source_label",
+        "status",
+        "note",
+        "created",
+        "updated",
+    )
+    inlines = (TextCorrectionEntryInline,)
+
+    @admin.display(description="source hash", ordering="source_hash")
+    def source_hash_short(self, obj: TextCorrection) -> str:
+        return obj.source_hash[:12]
+
+    def get_queryset(self, request):  # pragma: no cover
+        return super().get_queryset(request).select_related("author", "document")
+
+
 class ShareLinksAdmin(GuardedModelAdmin):
     list_display = ("created", "expiration", "document")
     list_filter = ("created", "expiration", "owner")
@@ -241,6 +292,8 @@ admin.site.register(SavedView, SavedViewAdmin)
 admin.site.register(StoragePath, StoragePathAdmin)
 admin.site.register(PaperlessTask, TaskAdmin)
 admin.site.register(Note, NotesAdmin)
+admin.site.register(TextCorrection, TextCorrectionAdmin)
+admin.site.register(TextCorrectionEntry, admin.ModelAdmin)
 admin.site.register(ShareLink, ShareLinksAdmin)
 admin.site.register(ShareLinkBundle, ShareLinkBundleAdmin)
 admin.site.register(CustomField, CustomFieldsAdmin)

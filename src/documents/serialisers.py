@@ -23,6 +23,7 @@ from django.core.validators import MinValueValidator
 from django.core.validators import integer_validator
 from django.db import transaction
 from django.db.models import Count
+from django.db.models import Prefetch
 from django.db.models import Q
 from django.db.models.functions import Lower
 from django.utils import timezone
@@ -70,6 +71,8 @@ from documents.models import ShareLink
 from documents.models import ShareLinkBundle
 from documents.models import StoragePath
 from documents.models import Tag
+from documents.models import TextCorrection
+from documents.models import TextCorrectionEntry
 from documents.models import UiSettings
 from documents.models import Workflow
 from documents.models import WorkflowAction
@@ -93,6 +96,9 @@ from documents.regex import validate_regex_pattern
 from documents.templating.filepath import validate_filepath_template_and_render
 from documents.templating.utils import convert_format_str_to_template_format
 from documents.templating.workflows import validate_workflow_template
+from documents.text_corrections import apply_current_corrections
+from documents.text_corrections import current_correction_summary
+from documents.text_corrections import evaluate_correction
 from documents.validators import monetary_validator
 from documents.validators import uri_validator
 from documents.validators import url_validator
@@ -949,6 +955,126 @@ class NoteCreateSerializer(serializers.Serializer[dict[str, Any]]):
     )
 
 
+class TextCorrectionScopeInputSerializer(serializers.Serializer[dict[str, Any]]):
+    """One corrected scope in a correction submission."""
+
+    anchor_text = serializers.CharField(
+        help_text="Exact paragraph/span of the current extracted text being corrected.",
+    )
+    corrected_text = serializers.CharField(
+        allow_blank=True,
+        help_text="The user-confirmed replacement text for the scope.",
+    )
+    order = serializers.IntegerField(required=False, min_value=0)
+    anchor_start = serializers.IntegerField(required=False, min_value=0)
+
+
+class TextCorrectionCreateSerializer(serializers.Serializer[dict[str, Any]]):
+    """Create a new user-confirmed correction revision for a document."""
+
+    entries = TextCorrectionScopeInputSerializer(many=True)
+    note = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=255,
+        default="",
+    )
+    source_label = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=128,
+        default="",
+    )
+
+
+class TextCorrectionEntrySerializer(serializers.ModelSerializer[TextCorrectionEntry]):
+    class Meta:
+        model = TextCorrectionEntry
+        fields = (
+            "id",
+            "order",
+            "anchor_text",
+            "corrected_text",
+            "source_start",
+            "source_end",
+            "source_paragraph_index",
+            "match_state",
+        )
+        read_only_fields = (
+            "id",
+            "source_start",
+            "source_end",
+            "source_paragraph_index",
+            "match_state",
+        )
+
+
+class TextCorrectionSerializer(serializers.ModelSerializer[TextCorrection]):
+    """
+    A correction record with its scopes and the LIVE reconciliation state
+    against the document's current machine text.
+
+    The persisted ``status``/``match_state`` columns are updated by the
+    reprocess pipeline; the representation always recomputes the match so the
+    API reports conflict state even if the content changed through another
+    path. Per-scope ``match_state`` is overridden with the live state and
+    current span/paragraph are added.
+    """
+
+    author = BasicUserSerializer(read_only=True)
+    entries = TextCorrectionEntrySerializer(many=True, read_only=True)
+    resolution_status = serializers.CharField(read_only=True)
+    conflict_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = TextCorrection
+        fields = (
+            "id",
+            "document",
+            "author",
+            "source_hash",
+            "source_label",
+            "status",
+            "resolution_status",
+            "conflict_count",
+            "note",
+            "created",
+            "updated",
+            "entries",
+        )
+        read_only_fields = (
+            "id",
+            "document",
+            "source_hash",
+            "source_label",
+            "status",
+            "created",
+            "updated",
+        )
+
+    def to_representation(self, instance: TextCorrection) -> dict[str, Any]:
+        data = super().to_representation(instance)
+        machine_text = self.context.get("machine_text")
+        resolution = evaluate_correction(instance, machine_text)
+        data["resolution_status"] = resolution.status.value
+        data["conflict_count"] = resolution.conflict_count
+
+        live_scopes = {scope.entry_id: scope for scope in resolution.entries}
+        entries: list[dict[str, Any]] = []
+        for entry in instance.entries.all().order_by("order", "id"):
+            entry_data = TextCorrectionEntrySerializer(entry).data
+            scope = live_scopes.get(entry.pk)
+            if scope is not None:
+                entry_data["match_state"] = scope.state.value
+                entry_data["current_start"] = scope.start
+                entry_data["current_end"] = scope.end
+                entry_data["current_paragraph_index"] = scope.paragraph_index
+                entry_data["detail"] = scope.detail
+            entries.append(entry_data)
+        data["entries"] = entries
+        return data
+
+
 def _get_viewable_duplicates(
     document: Document,
     user: User | None,
@@ -1011,6 +1137,7 @@ class DocumentSerializer(
         serializers.PrimaryKeyRelatedField(read_only=True)
     )
     versions = SerializerMethodField()
+    text_correction = serializers.SerializerMethodField()
 
     custom_fields = CustomFieldInstanceSerializer(
         many=True,
@@ -1094,6 +1221,11 @@ class DocumentSerializer(
 
         return [build_info(doc) for doc in versions]
 
+    def get_text_correction(self, obj: Document) -> dict[str, Any] | None:
+        # The viewset prefetches text_corrections__entries; other callers get
+        # a bounded lookup inside the summary helper.
+        return current_correction_summary(obj)
+
     def get_original_file_name(self, obj) -> str | None:
         return obj.original_filename
 
@@ -1105,14 +1237,22 @@ class DocumentSerializer(
 
     def to_representation(self, instance):
         doc = super().to_representation(instance)
-        if "content" in self.fields and has_prefetched_effective_content(instance):
-            # Only resolve version-aware content when it's cheap: an SQL
-            # annotation or a versions prefetch is already on the instance.
-            # A caller that set up neither (e.g. TrashView, GlobalSearchView,
-            # which build their own querysets) gets the document's own,
-            # unresolved content instead of paying for an extra per-instance
-            # query -- same as before effective_content resolution existed.
-            doc["content"] = instance.get_effective_content() or ""
+        if "content" in self.fields:
+            if has_prefetched_effective_content(instance):
+                # Resolve the newest file version when the queryset set up the
+                # annotation/prefetch for it.
+                machine_content = instance.get_effective_content() or ""
+            else:
+                # A caller that set up neither (e.g. TrashView,
+                # GlobalSearchView, search-hit hydration) gets the document's
+                # own machine content instead of paying for a per-instance
+                # version query -- same as before effective_content resolution
+                # existed.
+                machine_content = instance.content or ""
+            # The correction layer is applied on top of the machine text;
+            # conflicted scopes are withheld by the service, so the returned
+            # content is always the effective (display) text.
+            doc["content"] = apply_current_corrections(instance, machine_content)
         if self.truncate_content and "content" in self.fields:
             doc["content"] = doc.get("content")[0:550]
         return doc
@@ -1260,6 +1400,7 @@ class DocumentSerializer(
             "mime_type",
             "root_document",
             "versions",
+            "text_correction",
         )
         read_only_fields = ("deleted_at",)
         list_serializer_class = OwnedObjectListSerializer
@@ -1293,7 +1434,19 @@ class SearchResultSerializer(DocumentSerializer):
                 "document_type",
                 "owner",
             )
-            .prefetch_related("tags", "custom_fields", "notes")
+            .prefetch_related(
+                "tags",
+                "custom_fields",
+                "notes",
+                Prefetch(
+                    "text_corrections",
+                    queryset=TextCorrection.objects.select_related("author")
+                    .prefetch_related(
+                        "entries",
+                    )
+                    .order_by("-created", "-id"),
+                ),
+            )
             .filter(id__in=ids)
         }
 
