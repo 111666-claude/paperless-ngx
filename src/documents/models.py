@@ -1001,6 +1001,69 @@ class PaperlessTask(ModelWithOwner):
         return []
 
 
+class UploadIdempotencyRecord(models.Model):
+    """
+    Maps a user-supplied idempotency key for document uploads to the consume
+    task it created, so a retried upload with the same key and the same
+    request content returns the original task ID instead of queueing a
+    duplicate consumption.
+
+    Records are scoped to a single user and expire after TTL, after which the
+    key may be reused for a new upload.
+    """
+
+    TTL = datetime.timedelta(hours=24)
+
+    owner = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="upload_idempotency_records",
+        verbose_name=_("owner"),
+    )
+
+    key = models.CharField(
+        max_length=255,
+        verbose_name=_("idempotency key"),
+        help_text=_("Client-supplied key identifying one logical upload"),
+    )
+
+    request_hash = models.CharField(
+        max_length=64,
+        verbose_name=_("request hash"),
+        help_text=_("SHA-256 digest of the uploaded file and metadata"),
+    )
+
+    task_id = models.CharField(
+        max_length=72,
+        verbose_name=_("Task ID"),
+        help_text=_("Celery task ID of the queued consumption"),
+    )
+
+    created = models.DateTimeField(
+        default=timezone.now,
+        verbose_name=_("created"),
+    )
+
+    expires = models.DateTimeField(
+        verbose_name=_("expires"),
+        help_text=_("After this time the key may be reused for a new upload"),
+        db_index=True,
+    )
+
+    class Meta:
+        verbose_name = _("upload idempotency record")
+        verbose_name_plural = _("upload idempotency records")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["owner", "key"],
+                name="documents_uploadidempotency_unique_owner_key",
+            ),
+        ]
+
+    def __str__(self) -> str:  # pragma: no cover
+        return f"UploadIdempotencyRecord [{self.owner_id}:{self.key[:16]}]"
+
+
 class Note(SoftDeleteModel):
     class Format(models.TextChoices):
         PLAIN = ("plain", _("Plain"))

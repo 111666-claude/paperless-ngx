@@ -1,4 +1,6 @@
+import hashlib
 import itertools
+import json
 import logging
 import os
 import platform
@@ -34,6 +36,7 @@ from django.contrib.auth.models import Group
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db import connections
+from django.db import transaction
 from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.recorder import MigrationRecorder
 from django.db.models import Avg
@@ -170,6 +173,7 @@ from documents.models import ShareLinkBundle
 from documents.models import StoragePath
 from documents.models import Tag
 from documents.models import UiSettings
+from documents.models import UploadIdempotencyRecord
 from documents.models import Workflow
 from documents.models import WorkflowAction
 from documents.models import WorkflowTrigger
@@ -3484,6 +3488,20 @@ class RemovePasswordDocumentsView(DocumentOperationPermissionMixin):
             "description": "Further documentation",
             "url": "https://docs.paperless-ngx.com/api/#file-uploads",
         },
+        parameters=[
+            OpenApiParameter(
+                name="Idempotency-Key",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.HEADER,
+                required=False,
+                description=(
+                    "Optional client-supplied key making the upload idempotent: "
+                    "retrying with the same key and the same content returns the "
+                    "original task ID instead of queueing a duplicate. Reusing "
+                    "the key with different content is rejected with 409."
+                ),
+            ),
+        ],
         responses={
             (200, "application/json"): OpenApiTypes.STR,
         },
@@ -3494,11 +3512,54 @@ class PostDocumentView(GenericAPIView[Any]):
     serializer_class = PostDocumentSerializer
     parser_classes = (parsers.MultiPartParser,)
 
+    @staticmethod
+    def _request_digest(
+        file_hash: str,
+        doc_name: str,
+        title: str | None,
+        correspondent_id: int | None,
+        document_type_id: int | None,
+        storage_path_id: int | None,
+        tag_ids: list[int] | None,
+        created: datetime | None,
+        archive_serial_number: int | None,
+        custom_fields: dict | list | None,
+        from_webui: bool | None,
+    ) -> str:
+        """
+        Builds a stable digest of everything that defines the upload, so a
+        retried request can be told apart from a different one reusing the
+        same idempotency key.
+        """
+        payload = {
+            "file_sha256": file_hash,
+            "filename": doc_name,
+            "title": title,
+            "correspondent": correspondent_id,
+            "document_type": document_type_id,
+            "storage_path": storage_path_id,
+            "tags": sorted(tag_ids) if tag_ids else None,
+            "created": created.isoformat() if created else None,
+            "archive_serial_number": archive_serial_number,
+            "custom_fields": custom_fields,
+            "from_webui": bool(from_webui),
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode(),
+        ).hexdigest()
+
     def post(self, request, *args, **kwargs):
         if not request.user.has_perm("documents.add_document"):
             return HttpResponseForbidden("Insufficient permissions")
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
+        idempotency_key = request.headers.get("Idempotency-Key", "").strip() or None
+        if idempotency_key is not None and len(idempotency_key) > 255:
+            return Response(
+                {"error": "Idempotency-Key must not exceed 255 characters"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         doc_name, doc_file = serializer.validated_data.get("document")
         doc_name = normalize("NFC", doc_name)
@@ -3520,8 +3581,10 @@ class PostDocumentView(GenericAPIView[Any]):
             pathvalidate.sanitize_filename(doc_name),
         )
 
+        file_hasher = hashlib.sha256()
         with temp_file_path.open("wb") as scratch_file:
             for chunk in doc_file.chunks():
+                file_hasher.update(chunk)
                 scratch_file.write(chunk)
 
         os.utime(temp_file_path, times=(t, t))
@@ -3548,6 +3611,58 @@ class PostDocumentView(GenericAPIView[Any]):
             custom_fields=custom_fields,
         )
 
+        idempotency_record = None
+        if idempotency_key is not None:
+            request_hash = self._request_digest(
+                file_hash=file_hasher.hexdigest(),
+                doc_name=doc_name,
+                title=title,
+                correspondent_id=correspondent_id,
+                document_type_id=document_type_id,
+                storage_path_id=storage_path_id,
+                tag_ids=tag_ids,
+                created=created,
+                archive_serial_number=archive_serial_number,
+                custom_fields=custom_fields,
+                from_webui=from_webui,
+            )
+            with transaction.atomic():
+                idempotency_record = (
+                    UploadIdempotencyRecord.objects.select_for_update()
+                    .filter(owner=request.user, key=idempotency_key)
+                    .first()
+                )
+                if (
+                    idempotency_record is not None
+                    and idempotency_record.expires <= timezone.now()
+                ):
+                    # Expired: the key is free to be used for a new upload
+                    idempotency_record.delete()
+                    idempotency_record = None
+                if idempotency_record is not None:
+                    if idempotency_record.request_hash != request_hash:
+                        return Response(
+                            {
+                                "error": (
+                                    "Idempotency-Key was already used with "
+                                    "different content"
+                                ),
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                    task = PaperlessTask.objects.filter(
+                        task_id=idempotency_record.task_id,
+                    ).first()
+                    if task is None or task.status not in (
+                        PaperlessTask.Status.FAILURE,
+                        PaperlessTask.Status.REVOKED,
+                    ):
+                        # Same request again: return the original task instead
+                        # of queueing a duplicate consumption
+                        return Response(idempotency_record.task_id)
+                    # The original task failed: fall through and queue a fresh
+                    # task under the same key
+
         async_task = consume_file.apply_async(
             kwargs={"input_doc": input_doc, "overrides": input_doc_overrides},
             headers={
@@ -3558,6 +3673,21 @@ class PostDocumentView(GenericAPIView[Any]):
                 ),
             },
         )
+
+        if idempotency_key is not None:
+            expires = timezone.now() + UploadIdempotencyRecord.TTL
+            if idempotency_record is not None:
+                idempotency_record.task_id = async_task.id
+                idempotency_record.expires = expires
+                idempotency_record.save(update_fields=["task_id", "expires"])
+            else:
+                UploadIdempotencyRecord.objects.create(
+                    owner=request.user,
+                    key=idempotency_key,
+                    request_hash=request_hash,
+                    task_id=async_task.id,
+                    expires=expires,
+                )
 
         return Response(async_task.id)
 
