@@ -720,12 +720,16 @@ def run_workflows_for_documents(
         root_document__isnull=True,
     ):
         try:
-            run_workflows(
-                trigger_type=WorkflowTrigger.WorkflowTriggerType.MANUAL,
-                document=document,
-                workflow_to_run=workflow,
-                skip_matching=not filter_documents,
-            )
+            # Per-document transaction: a type-constraint rejection (or any
+            # workflow failure) rolls back the action writes for this document
+            # without affecting the other selected documents.
+            with transaction.atomic():
+                run_workflows(
+                    trigger_type=WorkflowTrigger.WorkflowTriggerType.MANUAL,
+                    document=document,
+                    workflow_to_run=workflow,
+                    skip_matching=not filter_documents,
+                )
             # Manual runs dont send document_updated signal, so ws here to ensure clients are refreshed
             send_websocket_document_updated(
                 sender=None,

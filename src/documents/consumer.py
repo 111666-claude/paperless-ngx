@@ -96,6 +96,17 @@ class WorkflowTriggerPlugin(
         )
         if overrides:
             self.metadata.update(overrides)
+        # Enforce administrator-configured type-level field constraints on
+        # the final prospective metadata (upload values merged with workflow
+        # assignments) before the Document row and field instances are
+        # created. Raising here fails consumption with no document written.
+        from documents.type_constraints import TypeConstraintViolationError
+        from documents.type_constraints import check_metadata_overrides
+
+        try:
+            check_metadata_overrides(self.metadata)
+        except TypeConstraintViolationError as e:
+            raise ConsumerError(str(e)) from e
         return msg
 
 

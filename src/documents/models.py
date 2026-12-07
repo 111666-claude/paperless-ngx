@@ -199,6 +199,75 @@ class DocumentType(MatchingModel):
         verbose_name_plural = _("document types")
 
 
+class TypeFieldConstraint(models.Model):
+    """
+    Administrator-configured required custom-field combinations for a
+    :class:`DocumentType`.
+
+    ``rules`` is a list of requirement groups. Each group is a list of
+    :class:`CustomField` primary keys that must all hold a non-empty value on
+    a document carrying this type. Every group must be satisfied; fields not
+    listed in any group are never constrained.
+
+    ``version`` is the optimistic-concurrency token for the preview/publish
+    flow. A publish carrying ``expected_version`` only lands when the stored
+    version still matches, so a preview taken against an older rule set can
+    never overwrite rules published by another administrator in between.
+    """
+
+    document_type = models.OneToOneField(
+        DocumentType,
+        on_delete=models.CASCADE,
+        related_name="field_constraint",
+        verbose_name=_("document type"),
+    )
+
+    rules = models.JSONField(
+        _("rules"),
+        default=list,
+        blank=True,
+        help_text=_(
+            "List of required field groups, each an object with a 'fields' "
+            "list of custom field ids that must all have a value.",
+        ),
+    )
+
+    version = models.PositiveIntegerField(
+        _("version"),
+        default=1,
+        help_text=_("Monotonic version of the published rule set."),
+    )
+
+    created = models.DateTimeField(
+        _("created"),
+        default=timezone.now,
+        db_index=True,
+        editable=False,
+    )
+
+    updated = models.DateTimeField(
+        _("updated"),
+        auto_now=True,
+    )
+
+    updated_by = models.ForeignKey(
+        User,
+        blank=True,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+        verbose_name=_("updated by"),
+    )
+
+    class Meta:
+        verbose_name = _("type field constraint")
+        verbose_name_plural = _("type field constraints")
+        ordering = ("document_type__name",)
+
+    def __str__(self) -> str:
+        return f"Field constraint for {self.document_type} (v{self.version})"
+
+
 class StoragePath(MatchingModel):
     path = models.TextField(
         _("path"),
@@ -1519,6 +1588,7 @@ if settings.AUDIT_LOG_ENABLED:
     auditlog.register(Correspondent)
     auditlog.register(Tag)
     auditlog.register(DocumentType)
+    auditlog.register(TypeFieldConstraint)
     auditlog.register(Note)
     auditlog.register(CustomField)
     auditlog.register(CustomFieldInstance)

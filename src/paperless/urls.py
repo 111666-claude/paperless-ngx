@@ -23,6 +23,8 @@ from documents.views import ChatStreamingView
 from documents.views import CorrespondentViewSet
 from documents.views import CustomFieldViewSet
 from documents.views import DeleteDocumentsView
+from documents.views import DocumentTypeFieldConstraintPreviewView
+from documents.views import DocumentTypeFieldConstraintView
 from documents.views import DocumentTypeViewSet
 from documents.views import EditPdfDocumentsView
 from documents.views import GlobalSearchView
@@ -50,6 +52,7 @@ from documents.views import SystemStatusView
 from documents.views import TagViewSet
 from documents.views import TasksViewSet
 from documents.views import TrashView
+from documents.views import TypeFieldConstraintViewSet
 from documents.views import UiSettingsView
 from documents.views import UnifiedSearchViewSet
 from documents.views import WorkflowActionViewSet
@@ -94,6 +97,11 @@ api_router.register(r"workflow_triggers", WorkflowTriggerViewSet)
 api_router.register(r"workflow_actions", WorkflowActionViewSet)
 api_router.register(r"workflows", WorkflowViewSet)
 api_router.register(r"custom_fields", CustomFieldViewSet)
+api_router.register(
+    r"type_field_constraints",
+    TypeFieldConstraintViewSet,
+    basename="type-field-constraint",
+)
 api_router.register(r"ocr_templates", OcrTemplateViewSet)
 api_router.register(r"config", ApplicationConfigurationViewSet)
 api_router.register(r"processed_mail", ProcessedMailViewSet)
@@ -305,6 +313,16 @@ urlpatterns = [
                     ),
                 ),
                 re_path("^auth/headless/", include("allauth.headless.urls")),
+                re_path(
+                    r"^document_types/(?P<pk>[0-9]+)/field_constraint/preview/$",
+                    DocumentTypeFieldConstraintPreviewView.as_view(),
+                    name="document_type_field_constraint_preview",
+                ),
+                re_path(
+                    r"^document_types/(?P<pk>[0-9]+)/field_constraint/$",
+                    DocumentTypeFieldConstraintView.as_view(),
+                    name="document_type_field_constraint",
+                ),
                 re_path(
                     "^$",  # Redirect to the API swagger view
                     RedirectView.as_view(url="schema/view/"),

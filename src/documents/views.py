@@ -86,6 +86,7 @@ from rest_framework import parsers
 from rest_framework import serializers
 from rest_framework import status
 from rest_framework.decorators import action
+from rest_framework.exceptions import APIException
 from rest_framework.exceptions import NotFound
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.exceptions import ValidationError
@@ -106,6 +107,7 @@ from rest_framework.viewsets import ReadOnlyModelViewSet
 from rest_framework.viewsets import ViewSet
 
 from documents import bulk_edit
+from documents import type_constraints
 from documents.bulk_download import ArchiveOnlyStrategy
 from documents.bulk_download import OriginalAndArchiveStrategy
 from documents.bulk_download import OriginalsOnlyStrategy
@@ -169,6 +171,7 @@ from documents.models import ShareLink
 from documents.models import ShareLinkBundle
 from documents.models import StoragePath
 from documents.models import Tag
+from documents.models import TypeFieldConstraint
 from documents.models import UiSettings
 from documents.models import Workflow
 from documents.models import WorkflowAction
@@ -208,6 +211,8 @@ from documents.serialisers import DeleteDocumentsSerializer
 from documents.serialisers import DocumentBarcodeSerializer
 from documents.serialisers import DocumentSelectionSerializer
 from documents.serialisers import DocumentSerializer
+from documents.serialisers import DocumentTypeFieldConstraintPreviewSerializer
+from documents.serialisers import DocumentTypeFieldConstraintPublishSerializer
 from documents.serialisers import DocumentTypeSerializer
 from documents.serialisers import DocumentVersionLabelSerializer
 from documents.serialisers import DocumentVersionSerializer
@@ -241,6 +246,9 @@ from documents.serialisers import TaskSerializerV9
 from documents.serialisers import TaskSerializerV10
 from documents.serialisers import TaskSummarySerializer
 from documents.serialisers import TrashSerializer
+from documents.serialisers import TypeFieldConstraintPreviewSerializer
+from documents.serialisers import TypeFieldConstraintPublishSerializer
+from documents.serialisers import TypeFieldConstraintSerializer
 from documents.serialisers import UiSettingsViewSerializer
 from documents.serialisers import WorkflowActionSerializer
 from documents.serialisers import WorkflowSerializer
@@ -717,6 +725,125 @@ class DocumentTypeViewSet(
     )
     filterset_class = DocumentTypeFilterSet
     ordering_fields = ("name", "matching_algorithm", "match", "document_count")
+
+
+class ConstraintVersionConflict(APIException):
+    """Raised when a versioned publish is based on a stale rule version."""
+
+    status_code = HTTPStatus.CONFLICT
+    default_detail = (
+        "The type field constraints were changed by another administrator. "
+        "Re-run the preview against the current rules and publish again."
+    )
+    default_code = type_constraints.VERSION_CONFLICT_CODE
+
+
+class TypeFieldConstraintViewSet(GenericViewSet):
+    """
+    Administrator configuration of per-document-type required custom-field
+    combinations, plus the preview and versioned-publish flow.
+    """
+
+    permission_classes = (IsAuthenticated, PaperlessAdminPermissions)
+    serializer_class = TypeFieldConstraintSerializer
+
+    def get_queryset(self):
+        return TypeFieldConstraint.objects.select_related(
+            "document_type",
+            "updated_by",
+        ).order_by("document_type__name")
+
+    def list(self, request, *args, **kwargs):
+        serializer = self.get_serializer(self.get_queryset(), many=True)
+        return Response(serializer.data)
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = get_object_or_404(self.get_queryset(), pk=kwargs.get("pk"))
+        return Response(self.get_serializer(instance).data)
+
+    @action(detail=False, methods=["post"], url_path="preview")
+    def preview(self, request):
+        serializer = TypeFieldConstraintPreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        report = type_constraints.preview_rules(
+            serializer.validated_data["document_type"],
+            serializer.validated_data["rules"],
+        )
+        return Response(report)
+
+    @action(detail=False, methods=["post"], url_path="publish")
+    def publish(self, request):
+        serializer = TypeFieldConstraintPublishSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            constraint = type_constraints.publish_rules(
+                document_type_id=data["document_type"].pk,
+                rules=data["rules"],
+                expected_version=data["expected_version"],
+                user=request.user,
+            )
+        except type_constraints.ConstraintVersionConflictError as exc:
+            raise ConstraintVersionConflict(str(exc)) from exc
+        return Response(
+            TypeFieldConstraintSerializer(constraint).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class DocumentTypeFieldConstraintView(GenericAPIView):
+    """
+    Nested configuration endpoint for a single document type:
+    ``GET/PUT /api/document_types/{pk}/field_constraint/``.
+
+    PUT publishes the supplied rules with an ``expected_version`` condition;
+    a stale preview yields HTTP 409 and leaves the current rules untouched.
+    """
+
+    permission_classes = (IsAuthenticated, PaperlessAdminPermissions)
+    serializer_class = TypeFieldConstraintSerializer
+
+    def get(self, request, pk):
+        document_type = get_object_or_404(DocumentType, pk=pk)
+        return Response(type_constraints.get_constraint_status(document_type.pk))
+
+    def put(self, request, pk):
+        document_type = get_object_or_404(DocumentType, pk=pk)
+        serializer = DocumentTypeFieldConstraintPublishSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            constraint = type_constraints.publish_rules(
+                document_type_id=document_type.pk,
+                rules=serializer.validated_data["rules"],
+                expected_version=serializer.validated_data["expected_version"],
+                user=request.user,
+            )
+        except type_constraints.ConstraintVersionConflictError as exc:
+            raise ConstraintVersionConflict(str(exc)) from exc
+        return Response(
+            TypeFieldConstraintSerializer(constraint).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class DocumentTypeFieldConstraintPreviewView(GenericAPIView):
+    """
+    Dry-run preview of proposed rules for one document type:
+    ``POST /api/document_types/{pk}/field_constraint/preview/``.
+    """
+
+    permission_classes = (IsAuthenticated, PaperlessAdminPermissions)
+    serializer_class = DocumentTypeFieldConstraintPreviewSerializer
+
+    def post(self, request, pk):
+        document_type = get_object_or_404(DocumentType, pk=pk)
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        report = type_constraints.preview_rules(
+            document_type,
+            serializer.validated_data["rules"],
+        )
+        return Response(report)
 
 
 @extend_schema_serializer(
@@ -3243,6 +3370,18 @@ class BulkEditView(DocumentOperationPermissionMixin):
             parameters=parameters,
         ):
             return HttpResponseForbidden("Insufficient permissions")
+
+        # Type-level field constraints are enforced at submission time, before
+        # the bulk operation is queued, so a rejecting request returns a
+        # structured 400 and never touches the documents.
+        try:
+            type_constraints.check_bulk_edit_submission(
+                operation=getattr(method, "__name__", str(method)),
+                parameters=parameters,
+                document_ids=documents,
+            )
+        except type_constraints.TypeConstraintViolationError as exc:
+            raise type_constraints.TypeConstraintViolationAPIError(exc) from exc
 
         try:
             return self._queue_bulk_operation(

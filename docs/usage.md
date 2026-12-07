@@ -821,6 +821,49 @@ The following custom field types are supported:
 - `Document Link`: reference(s) to other document(s) displayed as links, automatically creates a symmetrical link in reverse
 - `Select`: a pre-defined list of strings from which the user can choose
 
+### Type-level required field constraints
+
+Administrators can require particular combinations of custom fields for a
+document type. For example, after an accountant changes a document's type to
+`Invoice`, the `Invoice Number` and `Invoice Amount` custom fields can be
+mandatory together: every document of type `Invoice` must have both values
+filled.
+
+A constraint is a list of field groups; within a group every listed custom
+field must have a non-empty value, and all groups must be satisfied. The
+constraint is configured per document type and is enforced whenever a
+document is submitted through:
+
+- uploading / creating a document (including metadata supplied with the
+  upload);
+- editing a single document in the UI or API;
+- bulk editing document type or custom fields;
+- automated workflows, including assignment actions and workflow metadata
+  applied during consumption.
+
+Changing a constraint never modifies or deletes existing documents:
+documents that already lack the required values are kept and are reported by
+the constraint preview. Before publishing a new or changed rule set, an
+administrator previews the proposed rules to see exactly which existing
+documents are non-compliant and which fields they are missing. Publishing
+uses a version condition: the preview is based on a rule version, and the
+publish is rejected with `409 Conflict` if another administrator published
+a different rule set in the meantime. The administrator then re-runs the
+preview and publishes again.
+
+Legacy non-compliant documents remain readable and searchable, but any
+explicit save that would leave them non-compliant is rejected with an
+actionable error naming the missing fields (for example
+*"document 42 is assigned document type 'Invoice' but the required custom
+field(s) 'Invoice Number' (id 12), 'Invoice Amount' (id 15) are empty.
+Set the value(s) and submit again, or change the document type"*). Bulk and
+workflow changes are validated as a whole and rolled back when any selected
+document would violate the constraint.
+
+Configuration is available through the REST API
+(see [Type-level field constraints](api.md#type-level-field-constraints))
+and in the Django admin under **Documents → Type field constraints**.
+
 ## OCR Templates {#ocr-templates}
 
 OCR templates read text from fixed areas ("zones") of a document and write it to a

@@ -25,6 +25,7 @@ from django.db import DatabaseError
 from django.db import close_old_connections
 from django.db import connections
 from django.db import models
+from django.db import transaction
 from django.db.models import Q
 from django.dispatch import receiver
 from django.utils import timezone
@@ -32,6 +33,7 @@ from filelock import FileLock
 from rest_framework import serializers
 
 from documents import matching
+from documents import type_constraints
 from documents.caching import clear_document_caches
 from documents.caching import invalidate_llm_suggestions_cache
 from documents.caching import invalidate_suggestions_cache
@@ -825,13 +827,16 @@ def run_workflows_added(
     original_file=None,
     **kwargs,
 ) -> None:
-    run_workflows(
-        trigger_type=WorkflowTrigger.WorkflowTriggerType.DOCUMENT_ADDED,
-        document=document,
-        logging_group=logging_group,
-        overrides=None,
-        original_file=original_file,
-    )
+    # One transaction for the workflow's mutations so a type-constraint
+    # rejection rolls back every assignment/removal the workflow applied.
+    with transaction.atomic():
+        run_workflows(
+            trigger_type=WorkflowTrigger.WorkflowTriggerType.DOCUMENT_ADDED,
+            document=document,
+            logging_group=logging_group,
+            overrides=None,
+            original_file=original_file,
+        )
 
 
 def run_workflows_updated(
@@ -840,11 +845,12 @@ def run_workflows_updated(
     logging_group: uuid.UUID | None = None,
     **kwargs,
 ) -> None:
-    run_workflows(
-        trigger_type=WorkflowTrigger.WorkflowTriggerType.DOCUMENT_UPDATED,
-        document=document,
-        logging_group=logging_group,
-    )
+    with transaction.atomic():
+        run_workflows(
+            trigger_type=WorkflowTrigger.WorkflowTriggerType.DOCUMENT_UPDATED,
+            document=document,
+            logging_group=logging_group,
+        )
 
 
 def send_websocket_document_updated(
@@ -1036,6 +1042,16 @@ def run_workflows(
             if not use_overrides:
                 # limit title to 128 characters
                 document.title = document.title[:128]
+                # Type-level field constraints: validate the prospective final
+                # state (assignment actions above have staged the type and
+                # written custom-field rows inside the caller's transaction).
+                # A violation raises before the Document save; callers run the
+                # per-document workflow in a transaction so the partial action
+                # writes are rolled back.
+                type_constraints.check_document_instance(
+                    document,
+                    prospective_type_id=document.document_type_id,
+                )
                 # Save only the fields that workflow actions can set directly.
                 # Deliberately excludes filename and archive_filename — those are
                 # managed exclusively by update_filename_and_move_files via the

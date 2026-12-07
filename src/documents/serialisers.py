@@ -51,6 +51,7 @@ if settings.AUDIT_LOG_ENABLED:
 
 
 from documents import bulk_edit
+from documents import type_constraints
 from documents.data_models import DocumentSource
 from documents.filters import CustomFieldQueryParser
 from documents.models import Correspondent
@@ -70,6 +71,7 @@ from documents.models import ShareLink
 from documents.models import ShareLinkBundle
 from documents.models import StoragePath
 from documents.models import Tag
+from documents.models import TypeFieldConstraint
 from documents.models import UiSettings
 from documents.models import Workflow
 from documents.models import WorkflowAction
@@ -546,6 +548,67 @@ class DocumentTypeSerializer(MatchingModelSerializer, OwnedObjectSerializer):
             "user_can_change",
             "set_permissions",
         )
+
+
+class TypeFieldRuleGroupSerializer(serializers.Serializer[dict[str, Any]]):
+    """One required combination: every listed custom field must have a value."""
+
+    fields = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        allow_empty=False,
+    )
+
+
+class TypeFieldConstraintSerializer(serializers.ModelSerializer[TypeFieldConstraint]):
+    class Meta:
+        model = TypeFieldConstraint
+        fields = (
+            "id",
+            "document_type",
+            "rules",
+            "version",
+            "created",
+            "updated",
+            "updated_by",
+        )
+        read_only_fields = ("id", "version", "created", "updated", "updated_by")
+
+
+class TypeFieldConstraintRulesSerializer(serializers.Serializer[dict[str, Any]]):
+    """Shared rules payload for preview/publish requests."""
+
+    rules = TypeFieldRuleGroupSerializer(many=True, required=False, default=list)
+
+    def validate_rules(self, value):
+        try:
+            groups = type_constraints.parse_rule_groups(value)
+        except type_constraints.ConstraintRulesError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+        # Return the normalized payload shape used everywhere else.
+        return type_constraints.rules_to_payload(groups)
+
+
+class TypeFieldConstraintPreviewSerializer(TypeFieldConstraintRulesSerializer):
+    document_type = serializers.PrimaryKeyRelatedField(
+        queryset=DocumentType.objects.all(),
+    )
+
+
+class DocumentTypeFieldConstraintPreviewSerializer(TypeFieldConstraintRulesSerializer):
+    """Preview for the nested ``/document_types/{pk}/field_constraint/preview/`` route."""
+
+
+class TypeFieldConstraintPublishSerializer(TypeFieldConstraintRulesSerializer):
+    document_type = serializers.PrimaryKeyRelatedField(
+        queryset=DocumentType.objects.all(),
+    )
+    expected_version = serializers.IntegerField(min_value=0)
+
+
+class DocumentTypeFieldConstraintPublishSerializer(TypeFieldConstraintRulesSerializer):
+    """Publish for the nested document-type route; the type comes from the URL."""
+
+    expected_version = serializers.IntegerField(min_value=0)
 
 
 class TagSerializer(MatchingModelSerializer, OwnedObjectSerializer):
@@ -1147,6 +1210,38 @@ class DocumentSerializer(
                     ],
                 },
             )
+
+        # Administrator-configured type-level required custom-field
+        # combinations. Check the prospective post-submission state (merged
+        # over the persisted values for partial PATCHes) so an explicit edit
+        # of an already non-compliant legacy document is rejected with an
+        # actionable error instead of silently keeping it non-compliant.
+        if self.instance is not None:
+            if "document_type" in attrs:
+                effective_type_id = (
+                    attrs["document_type"].pk
+                    if attrs["document_type"] is not None
+                    else None
+                )
+            else:
+                effective_type_id = self.instance.document_type_id
+
+            value_overrides: dict[int, Any] | None = None
+            if attrs.get("custom_fields"):
+                value_overrides = {
+                    item["field"].pk: item.get("value")
+                    for item in attrs["custom_fields"]
+                }
+
+            try:
+                type_constraints.check_document_instance(
+                    self.instance,
+                    prospective_type_id=effective_type_id,
+                    value_overrides=value_overrides,
+                )
+            except type_constraints.TypeConstraintViolationError as exc:
+                raise type_constraints.TypeConstraintViolationAPIError(exc) from exc
+
         return super().validate(attrs)
 
     def update(self, instance: Document, validated_data):
@@ -2470,6 +2565,33 @@ class PostDocumentSerializer(serializers.Serializer[dict[str, Any]]):
         # support datetime format for created for backwards compatibility
         if isinstance(created, datetime):
             return created.date()
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        # Enforce administrator-configured type-level required field
+        # combinations at upload submission, before the file is stored or
+        # the consumption task is queued.
+        document_type_id = attrs.get("document_type")
+        custom_fields = attrs.get("custom_fields")
+        if isinstance(custom_fields, dict):
+            values = {int(field_id): value for field_id, value in custom_fields.items()}
+        elif isinstance(custom_fields, list):
+            values = {int(field_id): None for field_id in custom_fields}
+        else:
+            values = {}
+
+        try:
+            type_constraints.check_prospective_state(
+                document_id=None,
+                document_title=attrs.get("title") or "",
+                document_type_id=document_type_id,
+                values=values,
+            )
+        except type_constraints.TypeConstraintViolationError as exc:
+            raise type_constraints.TypeConstraintViolationAPIError(exc) from exc
+
+        return attrs
 
 
 class DocumentVersionSerializer(serializers.Serializer[dict[str, Any]]):

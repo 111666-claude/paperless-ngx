@@ -25,6 +25,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from documents import pdf_ops
+from documents import type_constraints
 from documents.data_models import ConsumableDocument
 from documents.data_models import DocumentMetadataOverrides
 from documents.data_models import DocumentSource
@@ -206,6 +207,15 @@ def set_document_type(
     if document_type:
         document_type = DocumentType.objects.only("pk").get(id=document_type)
 
+    # Task-time guard for type-level field constraints. The API view already
+    # pre-flights at submission; this also covers queued operations whose
+    # rules changed in between and direct callers. Raises before any write so
+    # the surrounding transaction rolls back cleanly.
+    type_constraints.check_set_document_type(
+        doc_ids,
+        document_type.pk if document_type is not None else None,
+    )
+
     qs = (
         Document.objects.filter(Q(id__in=doc_ids) & ~Q(document_type=document_type))
         .select_related("document_type")
@@ -334,6 +344,16 @@ def modify_custom_fields(
     *,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
+    # Task-time guard for type-level required field combinations, evaluated
+    # against the prospective post-edit state. Runs before any instance is
+    # written so a violation leaves every document untouched (the caller's
+    # transaction rolls back when invoked via execute_bulk_operation).
+    type_constraints.check_modify_custom_fields(
+        doc_ids,
+        add_custom_fields,
+        remove_custom_fields,
+    )
+
     qs = Document.objects.filter(id__in=doc_ids).only("pk")
     affected_docs = list(qs.values_list("pk", flat=True))
     # Ensure add_custom_fields is a list of (int, value) tuples, supports old API

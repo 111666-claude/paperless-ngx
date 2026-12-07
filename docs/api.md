@@ -354,6 +354,101 @@ operations, using the endpoint: `/api/bulk_edit_objects/`, which requires a json
 }
 ```
 
+## Type-level field constraints
+
+Administrators (staff users) can configure, for each document type,
+_required combinations_ of custom fields. A rule set is a list of groups;
+each group lists custom field ids that must all hold a non-empty value on
+a document of that type. Every group must be satisfied. For example, an
+`Invoice` type can require both the `Invoice Number` (id `12`) and
+`Invoice Amount` (id `15`) fields:
+
+```json
+{ "rules": [ { "fields": [12, 15] } ] }
+```
+
+An empty `rules` list disables the constraints for the type. Constraints
+are enforced at submission time on every document mutation channel:
+upload/create (`/api/documents/post_document/`), single document edit
+(`PATCH/PUT /api/documents/{id}/`), bulk edit
+(`/api/documents/bulk_edit/` with `set_document_type` or
+`modify_custom_fields`) and automated workflows (assignment actions and
+consumption-time workflow overrides). Existing documents are never modified
+or deleted when a rule is published; they remain visible, and any explicit
+edit of a non-compliant document is rejected with an actionable error
+naming the missing fields.
+
+### Configuration endpoints (nested under a document type)
+
+- `GET /api/document_types/{id}/field_constraint/` — returns the current
+  rule set and its `version` (`0` when no constraint has been published):
+
+  ```json
+  {
+    "document_type": 7,
+    "configured": true,
+    "version": 3,
+    "rules": [ { "fields": [12, 15] } ],
+    "updated": "2026-12-08T10:00:00Z",
+    "updated_by": 1
+  }
+  ```
+
+- `POST /api/document_types/{id}/field_constraint/preview/` with body
+  `{ "rules": [...] }` — dry-runs the proposed rules against the existing
+  documents of the type without saving anything. The response includes the
+  current published `version` (the value to use as `expected_version` when
+  publishing), counts and one violation per non-compliant document:
+
+  ```json
+  {
+    "document_type": { "id": 7, "name": "Invoice" },
+    "version": 1,
+    "rules": [ { "fields": [12, 15] } ],
+    "total_documents": 3,
+    "compliant_count": 1,
+    "non_compliant_count": 2,
+    "violations": [
+      {
+        "document_id": 42,
+        "document_title": "Old invoice",
+        "document_type": { "id": 7, "name": "Invoice" },
+        "missing_fields": [
+          { "id": 12, "name": "Invoice Number", "data_type": "string" },
+          { "id": 15, "name": "Invoice Amount", "data_type": "monetary" }
+        ],
+        "message": "document 42 is assigned document type 'Invoice' but the required custom field(s) 'Invoice Number' (id 12), 'Invoice Amount' (id 15) are empty. Set the value(s) and submit again, or change the document type to one without constraints."
+      }
+    ]
+  }
+  ```
+
+- `PUT /api/document_types/{id}/field_constraint/` with body
+  `{ "rules": [...], "expected_version": <version from the preview> }` —
+  publishes the rules with an optimistic version condition. The first
+  publish uses `expected_version: 0` and creates version `1`; every later
+  publish must carry the version it previewed against. If another
+  administrator published in between, the request returns
+  `409 Conflict` with code `type_field_constraint_version_conflict` and the
+  proposed rules are not stored (the transaction is rolled back). Re-run
+  the preview against the current rules and publish again. Invalid rule
+  shapes or unknown custom field ids return `400` with code
+  `type_field_constraint_rules_invalid`.
+
+The same operations are available as a top-level resource:
+
+- `GET /api/type_field_constraints/` and `GET /api/type_field_constraints/{id}/`
+- `POST /api/type_field_constraints/preview/` (body additionally includes
+  `"document_type": ID`)
+- `POST /api/type_field_constraints/publish/` (body additionally includes
+  `"document_type": ID` and `"expected_version": N`)
+
+A rejected document submission returns `400` with code
+`type_field_constraint_violation` and a `type_field_constraints` list of
+per-document violations; no part of the submission is persisted (bulk
+operations validate before the task is queued, and workflow application
+runs in a transaction that rolls back partial field writes).
+
 ## API Versioning
 
 The REST API is versioned.

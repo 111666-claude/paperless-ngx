@@ -15,6 +15,7 @@ from documents.models import ShareLink
 from documents.models import ShareLinkBundle
 from documents.models import StoragePath
 from documents.models import Tag
+from documents.models import TypeFieldConstraint
 from documents.tasks import update_document_parent_tags
 
 if settings.AUDIT_LOG_ENABLED:
@@ -233,6 +234,24 @@ class CustomFieldInstancesAdmin(GuardedModelAdmin):
         )
 
 
+class TypeFieldConstraintAdmin(GuardedModelAdmin):
+    list_display = ("document_type", "version", "updated", "updated_by")
+    list_filter = ("version",)
+    search_fields = ("document_type__name",)
+    raw_id_fields = ("updated_by",)
+    readonly_fields = ("version", "created", "updated")
+
+    def get_queryset(self, request):  # pragma: no cover
+        return (
+            super()
+            .get_queryset(request)
+            .select_related(
+                "document_type",
+                "updated_by",
+            )
+        )
+
+
 admin.site.register(Correspondent, CorrespondentAdmin)
 admin.site.register(Tag, TagAdmin)
 admin.site.register(DocumentType, DocumentTypeAdmin)
@@ -245,6 +264,7 @@ admin.site.register(ShareLink, ShareLinksAdmin)
 admin.site.register(ShareLinkBundle, ShareLinkBundleAdmin)
 admin.site.register(CustomField, CustomFieldsAdmin)
 admin.site.register(CustomFieldInstance, CustomFieldInstancesAdmin)
+admin.site.register(TypeFieldConstraint, TypeFieldConstraintAdmin)
 
 if settings.AUDIT_LOG_ENABLED:
 
