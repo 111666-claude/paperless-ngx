@@ -5,6 +5,7 @@ from celery import Task
 from celery import shared_task
 from django.core.cache import cache
 
+from paperless_mail.dedup import MailDedupLedgerStore
 from paperless_mail.mail import MailAccountHandler
 from paperless_mail.mail import MailError
 from paperless_mail.models import MailAccount
@@ -54,3 +55,16 @@ def process_mail_accounts(self: Task, account_ids: list[int] | None = None) -> s
             return "No new documents were added."
     finally:
         cache.delete(MAIL_FETCH_LOCK_KEY)
+
+
+@shared_task
+def purge_mail_dedup_ledger() -> str:
+    """
+    Removes deduplication ledger entries whose retention period has elapsed.
+
+    Expired entries are already ignored by the dedup check itself, so this
+    task only reclaims storage; it does not change dedup behavior.
+    """
+    deleted = MailDedupLedgerStore().purge_expired()
+    logger.info("Purged %s expired mail deduplication ledger entr(ies).", deleted)
+    return f"Purged {deleted} expired mail deduplication ledger entr(ies)."

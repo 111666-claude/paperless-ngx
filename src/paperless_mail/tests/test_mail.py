@@ -31,6 +31,7 @@ from paperless_mail.mail import apply_mail_action
 from paperless_mail.mail import error_callback
 from paperless_mail.mail import get_mailbox
 from paperless_mail.models import MailAccount
+from paperless_mail.models import MailDedupLedger
 from paperless_mail.models import MailRule
 from paperless_mail.models import ProcessedMail
 from paperless_mail.tests.factories import MailAccountFactory
@@ -160,7 +161,18 @@ class MailMocker(DirectoriesMixin, FileSystemAssertsMixin, TestCase):
         for args, kwargs in self._queue_consumption_tasks_mock.call_args_list:
             message = kwargs["message"]
             rule = kwargs["rule"]
-            apply_mail_action([], rule.pk, message.uid, message.subject, message.date)
+            fingerprint = kwargs["fingerprint"]
+            apply_mail_action(
+                [],
+                rule.pk,
+                message.uid,
+                message.subject,
+                message.date,
+                kwargs["uid_validity"],
+                fingerprint.message_id,
+                fingerprint.message_id_digest,
+                fingerprint.attachment_digest,
+            )
 
 
 def assert_eventually_equals(
@@ -1793,6 +1805,506 @@ class TestMail(
             len(self.mailMocker.bogus_mailbox.fetch("UNSEEN", mark_seen=False)),
             2,
         )  # still 2
+
+
+class TestMailDedupIntegration(
+    DirectoriesMixin,
+    FileSystemAssertsMixin,
+    TestCase,
+):
+    """
+    End-to-end behavior of the UID-independent deduplication ledger as driven
+    through MailAccountHandler. The cheap UID-based skip (ProcessedMail) stays
+    in place; these tests cover the additional Message-ID / attachment digest
+    path that survives a provider rebuilding the mailbox UIDs.
+    """
+
+    def setUp(self) -> None:
+        self.mailMocker = MailMocker()
+        self.mailMocker.setUp()
+        self.addCleanup(self.mailMocker.doCleanups)
+        self.handler = MailAccountHandler()
+
+        self.account = MailAccount.objects.create(
+            name="dedup-test",
+            imap_server="",
+            username="admin",
+            password="secret",
+        )
+        self.rule = MailRule.objects.create(
+            name="dedup-rule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.ATTACHMENTS_ONLY,
+        )
+
+        super().setUp()
+
+    def _place_messages(self, *messages) -> None:
+        self.mailMocker.bogus_mailbox.messages = list(messages)
+        self.mailMocker.bogus_mailbox.updateClient()
+
+    def _ledger_entry(self) -> MailDedupLedger:
+        return MailDedupLedger.objects.get(account=self.account)
+
+    def test_same_mail_new_uid_consumed_only_once(self) -> None:
+        """
+        GIVEN:
+            - A mail that is consumed successfully, with a stable Message-ID
+        WHEN:
+            - The provider rebuilds the mailbox UIDs and the same mail
+              reappears under a new UID, then the account is handled again
+        THEN:
+            - The second run queues no consumption and fetches nothing, while
+              the original UID-based ProcessedMail row and the ledger both
+              record exactly one successful handling
+        """
+        builder = self.mailMocker.messageBuilder
+        first = builder.create_message(
+            subject="Stable mail",
+            message_id="<stable@example.com>",
+        )
+        self._place_messages(first)
+
+        self.handler.handle_mail_account(self.account)
+        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 1)
+        self.mailMocker.apply_mail_actions()
+
+        self.assertEqual(ProcessedMail.objects.filter(rule=self.rule).count(), 1)
+        entry = self._ledger_entry()
+        self.assertEqual(entry.status, "SUCCESS")
+        self.assertEqual(entry.uid, first.uid)
+
+        # Simulate a UID rebuild: a freshly fetched copy carrying a new UID
+        # but the same Message-ID and the same attachment bytes.
+        rebuilt = builder.create_message(
+            subject="Stable mail",
+            message_id="<stable@example.com>",
+        )
+        self.assertNotEqual(rebuilt.uid, first.uid)
+        self._place_messages(rebuilt)
+
+        # The ledger can only be evaluated after fetching the body (the
+        # attachment digest needs it), but the mail must not be queued again.
+        with self.assertLogs("paperless_mail", level="DEBUG") as logs:
+            self.handler.handle_mail_account(self.account)
+
+        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 1)
+        self.assertTrue(
+            any(
+                "already consumed per Message-ID/attachment ledger" in line
+                for line in logs.output
+            ),
+        )
+        self.assertEqual(ProcessedMail.objects.filter(rule=self.rule).count(), 1)
+        self.assertEqual(
+            MailDedupLedger.objects.filter(account=self.account).count(),
+            1,
+        )
+        # The mail was not marked read again (the action is not re-applied)
+        self.assertFalse(rebuilt.seen)
+
+    def test_different_attachments_same_message_id_is_consumed(self) -> None:
+        """
+        GIVEN:
+            - A mail already consumed under a given Message-ID
+        WHEN:
+            - Another mail with the same Message-ID but genuinely different
+              attachment content arrives (even under a rebuilt UID)
+        THEN:
+            - It is consumed, because the attachment digest differs
+        """
+        builder = self.mailMocker.messageBuilder
+        original = builder.create_message(
+            message_id="<invoice@example.com>",
+            attachments=[_AttachmentDef(filename="invoice.pdf", content=b"PDF v1")],
+        )
+        self._place_messages(original)
+        self.handler.handle_mail_account(self.account)
+        self.mailMocker.apply_mail_actions()
+        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 1)
+
+        revised = builder.create_message(
+            message_id="<invoice@example.com>",
+            attachments=[_AttachmentDef(filename="invoice.pdf", content=b"PDF v2")],
+        )
+        self._place_messages(revised)
+        self.handler.handle_mail_account(self.account)
+        self.mailMocker.apply_mail_actions()
+
+        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 2)
+        self.assertEqual(
+            MailDedupLedger.objects.filter(account=self.account).count(),
+            2,
+        )
+
+    def test_different_accounts_do_not_suppress_each_other(self) -> None:
+        """
+        GIVEN:
+            - The same logical mail (same Message-ID and attachments) already
+              consumed by one account
+        WHEN:
+            - The same mail is presented by a second mail account
+        THEN:
+            - Both accounts consume it, since the ledger is per-account
+        """
+        builder = self.mailMocker.messageBuilder
+        message = builder.create_message(message_id="<shared@example.com>")
+
+        self._place_messages(message)
+        self.handler.handle_mail_account(self.account)
+        self.mailMocker.apply_mail_actions()
+
+        other_account = MailAccount.objects.create(
+            name="other-account",
+            imap_server="",
+            username="admin",
+            password="secret",
+        )
+        other_rule = MailRule.objects.create(
+            name="other-rule",
+            account=other_account,
+            action=MailRule.MailAction.MARK_READ,
+        )
+        # The other account sees the very same mail. The first account's
+        # mark-read action flagged it seen, so reset that for the second
+        # account's UNSEEN search criteria.
+        message.seen = False
+        self._place_messages(message)
+        MailAccountHandler().handle_mail_account(other_account)
+        self.mailMocker.apply_mail_actions()
+
+        self.assertEqual(
+            MailDedupLedger.objects.filter(account=self.account).count(),
+            1,
+        )
+        self.assertEqual(
+            MailDedupLedger.objects.filter(account=other_account).count(),
+            1,
+        )
+        self.assertEqual(
+            self.mailMocker._queue_consumption_tasks_mock.call_count,
+            2,
+        )
+        self.assertEqual(ProcessedMail.objects.filter(rule=other_rule).count(), 1)
+
+    def test_failed_consumption_does_not_mark_consumed_and_retries(self) -> None:
+        """
+        GIVEN:
+            - A mail whose consumption chord fails (e.g. the worker is
+              interrupted before the mail action runs)
+        WHEN:
+            - The account is handled again
+        THEN:
+            - The ledger holds a FAILED entry that does not suppress the mail,
+              so it is queued again; once it succeeds the ledger shows a single
+              SUCCESS entry for that fingerprint
+        """
+        builder = self.mailMocker.messageBuilder
+        message = builder.create_message(message_id="<retry@example.com>")
+        self._place_messages(message)
+
+        self.handler.handle_mail_account(self.account)
+        first_call = self.mailMocker._queue_consumption_tasks_mock.call_args
+        self.assertEqual(
+            self.mailMocker._queue_consumption_tasks_mock.call_count,
+            1,
+        )
+        fingerprint = first_call.kwargs["fingerprint"]
+
+        # Simulate the consumption failing before the mail action could run:
+        # only the error callback executes, recording both ledgers as FAILED.
+        error_callback(
+            None,
+            Exception("consumption interrupted"),
+            None,
+            rule_id=self.rule.pk,
+            message_uid=message.uid,
+            message_subject=message.subject,
+            message_date=message.date,
+            message_id=fingerprint.message_id,
+            message_id_digest=fingerprint.message_id_digest,
+            attachment_digest=fingerprint.attachment_digest,
+        )
+
+        ledger = MailDedupLedger.objects.get(account=self.account)
+        self.assertEqual(ledger.status, "FAILED")
+        self.assertFalse(
+            self.handler.dedup_ledger.is_consumed(
+                account=self.account,
+                fingerprint=fingerprint,
+            ),
+        )
+
+        # Retry: the FAILED ledger entry must not suppress the mail, which is
+        # queued a second time.
+        self._place_messages(message)
+        self.handler.handle_mail_account(self.account)
+        self.assertEqual(
+            self.mailMocker._queue_consumption_tasks_mock.call_count,
+            2,
+        )
+
+        # Now the retry completes successfully. Apply only the most recently
+        # queued chord, mirroring the single mail action of the retry run.
+        latest_kwargs = self.mailMocker._queue_consumption_tasks_mock.call_args.kwargs
+        apply_mail_action(
+            [],
+            latest_kwargs["rule"].pk,
+            latest_kwargs["message"].uid,
+            latest_kwargs["message"].subject,
+            latest_kwargs["message"].date,
+            latest_kwargs["uid_validity"],
+            latest_kwargs["fingerprint"].message_id,
+            latest_kwargs["fingerprint"].message_id_digest,
+            latest_kwargs["fingerprint"].attachment_digest,
+        )
+        ledger.refresh_from_db()
+        self.assertEqual(ledger.status, "SUCCESS")
+        self.assertEqual(
+            MailDedupLedger.objects.filter(account=self.account).count(),
+            1,
+        )
+        self.assertTrue(
+            self.handler.dedup_ledger.is_consumed(
+                account=self.account,
+                fingerprint=fingerprint,
+            ),
+        )
+
+        # A further run after the successful handling is suppressed by the
+        # ledger, even with a rebuilt UID.
+        rebuilt = builder.create_message(message_id="<retry@example.com>")
+        self._place_messages(rebuilt)
+        with self.assertLogs("paperless_mail", level="DEBUG") as logs:
+            self.handler.handle_mail_account(self.account)
+        self.assertTrue(
+            any(
+                "already consumed per Message-ID/attachment ledger" in line
+                for line in logs.output
+            ),
+        )
+        self.assertEqual(
+            self.mailMocker._queue_consumption_tasks_mock.call_count,
+            2,
+        )
+
+    def test_post_consume_failure_records_failed_and_allows_retry(self) -> None:
+        """
+        GIVEN:
+            - Consumption succeeds but applying the mail action raises
+        WHEN:
+            - apply_mail_action runs and fails
+        THEN:
+            - Both ProcessedMail and the ledger record FAILED and the mail is
+              still considered unconsumed, so a later run retries it
+        """
+        builder = self.mailMocker.messageBuilder
+        message = builder.create_message(message_id="<actionfail@example.com>")
+        self._place_messages(message)
+
+        self.handler.handle_mail_account(self.account)
+        queued = self.mailMocker._queue_consumption_tasks_mock.call_args
+
+        with (
+            mock.patch("paperless_mail.mail.get_mailbox") as mock_get_mailbox,
+            mock.patch("paperless_mail.mail.mailbox_login"),
+            mock.patch("paperless_mail.mail.get_rule_action") as mock_get_action,
+        ):
+            mock_mailbox = mock.MagicMock()
+            mock_get_mailbox.return_value.__enter__.return_value = mock_mailbox
+            mock_action = mock.MagicMock()
+            mock_action.post_consume.side_effect = errors.ImapToolsError("nope")
+            mock_get_action.return_value = mock_action
+
+            with self.assertRaises(errors.ImapToolsError):
+                apply_mail_action(
+                    [],
+                    self.rule.pk,
+                    message.uid,
+                    message.subject,
+                    message.date,
+                    queued.kwargs["fingerprint"].message_id,
+                    queued.kwargs["fingerprint"].message_id_digest,
+                    queued.kwargs["fingerprint"].attachment_digest,
+                )
+
+        ledger = MailDedupLedger.objects.get(account=self.account)
+        self.assertEqual(ledger.status, "FAILED")
+        processed = ProcessedMail.objects.get(uid=message.uid)
+        self.assertEqual(processed.status, "FAILED")
+        self.assertFalse(
+            self.handler.dedup_ledger.is_consumed(
+                account=self.account,
+                fingerprint=queued.kwargs["fingerprint"],
+            ),
+        )
+
+    def test_headerless_attachmentless_mails_not_mutually_suppressed(self) -> None:
+        """
+        GIVEN:
+            - An EML-consuming rule and two different mails that carry neither
+              a Message-ID nor attachments
+        WHEN:
+            - Both mails are fetched with distinct UIDs
+        THEN:
+            - Both are consumed, because their unusable fingerprints cannot
+              identify them; only the UID-based path guards them
+        """
+        MailRule.objects.create(
+            name="eml-rule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.EML_ONLY,
+        )
+        self.rule.enabled = False
+        self.rule.save()
+        builder = self.mailMocker.messageBuilder
+        first = builder.create_message(
+            subject="First headerless mail",
+            no_message_id=True,
+            attachments=[],
+        )
+        second = builder.create_message(
+            subject="Second headerless mail",
+            no_message_id=True,
+            attachments=[],
+        )
+        self._place_messages(first, second)
+
+        self.handler.handle_mail_account(self.account)
+
+        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 2)
+        # Nothing ledger-identifiable is available for these mails
+        self.assertEqual(
+            MailDedupLedger.objects.filter(account=self.account).count(),
+            0,
+        )
+
+    def test_uid_failed_row_does_not_block_retry(self) -> None:
+        """
+        GIVEN:
+            - A FAILED ProcessedMail row left behind by an interrupted
+              consumption, with the mail still carrying the same UID
+        WHEN:
+            - The account is handled again after a restart
+        THEN:
+            - The mail is fetched and queued again rather than being treated
+              as already processed
+        """
+        builder = self.mailMocker.messageBuilder
+        message = builder.create_message(message_id="<uidretry@example.com>")
+        self._place_messages(message)
+
+        ProcessedMail.objects.create(
+            rule=self.rule,
+            folder=self.rule.folder,
+            uid=message.uid,
+            subject=message.subject,
+            received=timezone.now(),
+            status="FAILED",
+            error="interrupted",
+        )
+
+        self.handler.handle_mail_account(self.account)
+
+        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 1)
+
+    def test_expired_ledger_entry_allows_reprocessing(self) -> None:
+        """
+        GIVEN:
+            - A consumed mail whose ledger entry has passed its retention
+        WHEN:
+            - The same mail (new UID, same fingerprint) is fetched again
+        THEN:
+            - It is consumed again because the entry no longer suppresses it
+        """
+        builder = self.mailMocker.messageBuilder
+        first = builder.create_message(message_id="<aged@example.com>")
+        self._place_messages(first)
+        self.handler.handle_mail_account(self.account)
+        self.mailMocker.apply_mail_actions()
+
+        entry = self._ledger_entry()
+        entry.expires_at = timezone.now() - timedelta(days=1)
+        entry.save()
+
+        rebuilt = builder.create_message(message_id="<aged@example.com>")
+        self._place_messages(rebuilt)
+        self.handler.handle_mail_account(self.account)
+        self.mailMocker.apply_mail_actions()
+
+        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 2)
+
+    def test_mail_without_message_id_uses_attachment_digest(self) -> None:
+        """
+        GIVEN:
+            - A mail with no Message-ID header
+        WHEN:
+            - The same attachment bytes reappear under a rebuilt UID
+        THEN:
+            - The attachment digest still dedupes the mail within the account
+        """
+        builder = self.mailMocker.messageBuilder
+        first = builder.create_message(
+            no_message_id=True,
+            attachments=[_AttachmentDef(content=b"headerless PDF")],
+        )
+        self._place_messages(first)
+        self.handler.handle_mail_account(self.account)
+        self.mailMocker.apply_mail_actions()
+
+        rebuilt = builder.create_message(
+            no_message_id=True,
+            attachments=[_AttachmentDef(content=b"headerless PDF")],
+        )
+        self._place_messages(rebuilt)
+        self.handler.handle_mail_account(self.account)
+
+        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 1)
+        entry = self._ledger_entry()
+        self.assertEqual(entry.message_id_digest, "")
+        self.assertEqual(entry.status, "SUCCESS")
+
+    def test_no_attachment_mail_dedupes_within_account(self) -> None:
+        """
+        GIVEN:
+            - An attachments-only rule and a mail carrying no attachments
+        WHEN:
+            - The same mail reappears with a rebuilt UID
+        THEN:
+            - It is recorded once as PROCESSED_WO_CONSUMPTION in both ledgers
+              and not fetched a second time
+        """
+        builder = self.mailMocker.messageBuilder
+        first = builder.create_message(
+            message_id="<empty@example.com>",
+            attachments=[],
+        )
+        self._place_messages(first)
+        self.handler.handle_mail_account(self.account)
+
+        entry = self._ledger_entry()
+        self.assertEqual(entry.status, "PROCESSED_WO_CONSUMPTION")
+
+        rebuilt = builder.create_message(
+            message_id="<empty@example.com>",
+            attachments=[],
+        )
+        self._place_messages(rebuilt)
+        with self.assertLogs("paperless_mail", level="DEBUG") as logs:
+            self.handler.handle_mail_account(self.account)
+
+        self.assertTrue(
+            any(
+                "already consumed per Message-ID/attachment ledger" in line
+                for line in logs.output
+            ),
+        )
+        self.assertEqual(
+            MailDedupLedger.objects.filter(account=self.account).count(),
+            1,
+        )
 
 
 class TestPostConsumeAction(TestCase):

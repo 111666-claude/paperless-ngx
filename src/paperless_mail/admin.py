@@ -4,6 +4,7 @@ from django.utils.translation import gettext_lazy as _
 from guardian.admin import GuardedModelAdmin
 
 from paperless_mail.models import MailAccount
+from paperless_mail.models import MailDedupLedger
 from paperless_mail.models import MailRule
 from paperless_mail.models import ProcessedMail
 
@@ -148,6 +149,43 @@ class ProcessedMailAdmin(admin.ModelAdmin):
     list_filter = ("status", "rule")
 
 
+class MailDedupLedgerAdmin(admin.ModelAdmin):
+    class Meta:
+        model = MailDedupLedger
+        fields = "__all__"
+
+    list_display = (
+        "account",
+        "message_id",
+        "status",
+        "processed",
+        "expires_at",
+    )
+
+    ordering = ["-processed"]
+
+    readonly_fields = [
+        "owner",
+        "account",
+        "message_id",
+        "message_id_digest",
+        "attachment_digest",
+        "uid",
+        "folder",
+        "subject",
+        "received",
+        "processed",
+        "expires_at",
+        "status",
+        "error",
+    ]
+
+    list_display_links = ["message_id"]
+
+    list_filter = ("status", "account")
+
+
 admin.site.register(MailAccount, MailAccountAdmin)
 admin.site.register(MailRule, MailRuleAdmin)
 admin.site.register(ProcessedMail, ProcessedMailAdmin)
+admin.site.register(MailDedupLedger, MailDedupLedgerAdmin)

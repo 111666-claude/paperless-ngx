@@ -8,6 +8,7 @@ import ssl
 import tempfile
 import traceback
 import unicodedata
+from dataclasses import dataclass
 from datetime import date
 from datetime import timedelta
 from fnmatch import fnmatch
@@ -48,6 +49,9 @@ from documents.parsers import is_mime_type_supported
 from documents.tasks import consume_file
 from paperless.network import is_public_ip
 from paperless.network import resolve_hostname_ips
+from paperless_mail.dedup import MailDedupLedgerStore
+from paperless_mail.dedup import MailFingerprint
+from paperless_mail.dedup import message_fingerprint
 from paperless_mail.models import MailAccount
 from paperless_mail.models import MailRule
 from paperless_mail.models import ProcessedMail
@@ -84,6 +88,11 @@ MAIL_FETCH_BATCH_SIZE = 500
 # stay comfortably under that ceiling for `uid__in` queries against
 # ProcessedMail.
 PROCESSED_UID_QUERY_BATCH_SIZE = 10_000
+
+# ProcessedMail statuses that represent a fully handled mail. FAILED rows are
+# deliberately excluded: a failed consumption must be retried on the next run,
+# not treated as already processed.
+PROCESSED_MAIL_SUPPRESSING_STATUSES = ("SUCCESS", "PROCESSED_WO_CONSUMPTION")
 
 
 class MailError(Exception):
@@ -259,11 +268,18 @@ def apply_mail_action(
     message_subject: str,
     message_date: datetime.datetime,
     uid_validity: str | None = None,
+    message_id: str = "",
+    message_id_digest: str = "",
+    attachment_digest: str = "",
 ) -> None:
     """
     This shared task applies the mail action of a particular mail rule to the
     given mail. Creates a ProcessedMail object, so that the mail won't be
     processed in the future.
+
+    On success the UID-independent deduplication ledger is also written, so a
+    provider rebuilding the mailbox UIDs cannot cause the same logical mail to
+    be consumed again.
     """
 
     rule = MailRule.objects.get(pk=rule_id)
@@ -272,6 +288,13 @@ def apply_mail_action(
     # Ensure the date is properly timezone aware
     if is_naive(message_date):
         message_date = make_aware(message_date)
+
+    fingerprint = MailFingerprint(
+        message_id=message_id,
+        message_id_digest=message_id_digest,
+        attachment_digest=attachment_digest,
+    )
+    ledger = MailDedupLedgerStore()
 
     try:
         with get_mailbox(
@@ -305,6 +328,17 @@ def apply_mail_action(
             received=message_date,
             status="SUCCESS",
         )
+        ledger.record(
+            account=account,
+            rule=rule,
+            message=_LedgerMessage(
+                uid=message_uid,
+                subject=message_subject,
+                date=message_date,
+            ),
+            fingerprint=fingerprint,
+            status="SUCCESS",
+        )
 
     except Exception:
         ProcessedMail.objects.create(
@@ -315,6 +349,20 @@ def apply_mail_action(
             uid_validity=uid_validity,
             subject=message_subject[:256],
             received=message_date,
+            status="FAILED",
+            error=traceback.format_exc(),
+        )
+        # A FAILED ledger entry must never suppress retries; is_consumed() only
+        # honors SUCCESS / PROCESSED_WO_CONSUMPTION entries.
+        ledger.record(
+            account=account,
+            rule=rule,
+            message=_LedgerMessage(
+                uid=message_uid,
+                subject=message_subject,
+                date=message_date,
+            ),
+            fingerprint=fingerprint,
             status="FAILED",
             error=traceback.format_exc(),
         )
@@ -331,6 +379,9 @@ def error_callback(
     message_subject: str,
     message_date: datetime.datetime,
     uid_validity: str | None = None,
+    message_id: str = "",
+    message_id_digest: str = "",
+    attachment_digest: str = "",
 ) -> None:
     """
     A shared task that is called whenever something goes wrong during
@@ -340,6 +391,7 @@ def error_callback(
     failed header task, not once per chord, so it must be idempotent.
     """
     rule = MailRule.objects.get(pk=rule_id)
+    account = MailAccount.objects.get(pk=rule.account.pk)
     received = make_aware(message_date) if is_naive(message_date) else message_date
 
     ProcessedMail.objects.get_or_create(
@@ -356,6 +408,38 @@ def error_callback(
         },
     )
 
+    # Record the failure in the dedup ledger without suppressing retries; the
+    # upsert keeps repeated errback invocations idempotent for the same mail.
+    MailDedupLedgerStore().record(
+        account=account,
+        rule=rule,
+        message=_LedgerMessage(
+            uid=message_uid,
+            subject=message_subject,
+            date=received,
+        ),
+        fingerprint=MailFingerprint(
+            message_id=message_id,
+            message_id_digest=message_id_digest,
+            attachment_digest=attachment_digest,
+        ),
+        status="FAILED",
+        error=traceback.format_exc(),
+    )
+
+
+@dataclass
+class _LedgerMessage:
+    """
+    Minimal message-shaped object carrying only the fields that
+    MailDedupLedgerStore.record() needs, allowing the deferred chord tasks to
+    pass primitive arguments instead of a full MailMessage.
+    """
+
+    uid: str
+    subject: str
+    date: datetime.datetime
+
 
 def queue_consumption_tasks(
     *,
@@ -363,11 +447,18 @@ def queue_consumption_tasks(
     rule: MailRule,
     message: MailMessage,
     uid_validity: str | None,
+    fingerprint: MailFingerprint,
 ) -> None:
     """
     Queue a list of consumption tasks (Signatures for the consume_file shared
     task) with celery.
     """
+
+    fingerprint_kwargs = {
+        "message_id": fingerprint.message_id,
+        "message_id_digest": fingerprint.message_id_digest,
+        "attachment_digest": fingerprint.attachment_digest,
+    }
 
     mail_action_task = apply_mail_action.s(
         rule_id=rule.pk,
@@ -375,6 +466,7 @@ def queue_consumption_tasks(
         message_subject=message.subject,
         message_date=message.date,
         uid_validity=uid_validity,
+        **fingerprint_kwargs,
     )
     chord(header=consume_tasks, body=mail_action_task).on_error(
         error_callback.s(
@@ -383,6 +475,7 @@ def queue_consumption_tasks(
             message_subject=message.subject,
             message_date=message.date,
             uid_validity=uid_validity,
+            **fingerprint_kwargs,
         ),
     ).delay()
 
@@ -582,6 +675,7 @@ class MailAccountHandler(LoggingMixin):
         self.renew_logging_group()
         self._init_preprocessors()
         self._current_uid_validity: str | None = None
+        self.dedup_ledger = MailDedupLedgerStore()
 
     def _init_preprocessors(self) -> None:
         self._message_preprocessors: list[MailMessagePreprocessor] = []
@@ -809,6 +903,7 @@ class MailAccountHandler(LoggingMixin):
                 rule=rule,
                 folder=rule.folder,
                 uid__in=uid_chunk,
+                status__in=PROCESSED_MAIL_SUPPRESSING_STATUSES,
             )
             if self._current_uid_validity is not None:
                 processed_uids_qs = processed_uids_qs.filter(
@@ -863,6 +958,7 @@ class MailAccountHandler(LoggingMixin):
                 rule=rule,
                 uid=message.uid,
                 folder=rule.folder,
+                status__in=PROCESSED_MAIL_SUPPRESSING_STATUSES,
             )
             if self._current_uid_validity is not None:
                 already_processed = already_processed.filter(
@@ -894,13 +990,28 @@ class MailAccountHandler(LoggingMixin):
     def _handle_message(self, message, rule: MailRule) -> int:
         message = self._preprocess_message(message)
 
+        account = rule.account
+        fingerprint = message_fingerprint(message)
+
+        # UID-independent dedup: the same logical mail presenting a new UID
+        # (e.g. after the provider rebuilt the mailbox UIDs) is only consumed
+        # once per account, while a different account or genuinely different
+        # attachments are not suppressed.
+        if self.dedup_ledger.is_consumed(account=account, fingerprint=fingerprint):
+            self.log.debug(
+                f"Rule {rule}: Skipping mail '{message.uid}' subject "
+                f"'{message.subject}' from '{message.from_}', already consumed "
+                "per Message-ID/attachment ledger.",
+            )
+            return 0
+
         # Skip Message handling when only attachments are to be processed but
         # message doesn't have any.
         if (
             not message.attachments
             and rule.consumption_scope == MailRule.ConsumptionScope.ATTACHMENTS_ONLY
         ):
-            self._record_processed_without_consumption(message, rule)
+            self._record_processed_without_consumption(message, rule, fingerprint)
             return 0
 
         self.log.debug(
@@ -948,9 +1059,10 @@ class MailAccountHandler(LoggingMixin):
                 rule=rule,
                 message=message,
                 uid_validity=self._current_uid_validity,
+                fingerprint=fingerprint,
             )
         else:
-            self._record_processed_without_consumption(message, rule)
+            self._record_processed_without_consumption(message, rule, fingerprint)
 
         return len(consume_tasks)
 
@@ -958,6 +1070,7 @@ class MailAccountHandler(LoggingMixin):
         self,
         message: MailMessage,
         rule: MailRule,
+        fingerprint: MailFingerprint | None = None,
     ) -> None:
         ProcessedMail.objects.get_or_create(
             rule=rule,
@@ -972,6 +1085,15 @@ class MailAccountHandler(LoggingMixin):
                 else message.date,
                 "status": "PROCESSED_WO_CONSUMPTION",
             },
+        )
+        if fingerprint is None:
+            fingerprint = message_fingerprint(message)
+        self.dedup_ledger.record(
+            account=rule.account,
+            rule=rule,
+            message=message,
+            fingerprint=fingerprint,
+            status="PROCESSED_WO_CONSUMPTION",
         )
 
     def filename_inclusion_matches(

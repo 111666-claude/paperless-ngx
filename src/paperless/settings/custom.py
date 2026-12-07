@@ -104,6 +104,17 @@ def parse_beat_schedule() -> dict:
             },
         },
         {
+            "name": "Purge expired mail deduplication ledger entries",
+            "env_key": "PAPERLESS_EMAIL_DEDUP_CLEANUP_CRON",
+            # Default daily at 01:30
+            "env_default": "30 1 * * *",
+            "task": "paperless_mail.tasks.purge_mail_dedup_ledger",
+            "options": {
+                # 1 hour before default schedule sends again
+                "expires": 23.0 * 60.0 * 60.0,
+            },
+        },
+        {
             "name": "Train the classifier",
             "env_key": "PAPERLESS_TRAIN_TASK_CRON",
             # Default hourly at 5 minutes past the hour

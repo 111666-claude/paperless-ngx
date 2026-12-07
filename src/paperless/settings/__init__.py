@@ -570,6 +570,14 @@ EMAIL_ALLOW_INTERNAL_HOSTS = get_bool_from_env(
     "true",
 )
 
+# Number of days a mail deduplication ledger entry remains valid. Entries keep
+# a mail from being consumed again after its provider rebuilds its IMAP UIDs,
+# but are ignored (and eventually purged) once this retention period elapses.
+EMAIL_DEDUP_RETENTION_DAYS: Final[int] = get_int_from_env(
+    "PAPERLESS_EMAIL_DEDUP_RETENTION_DAYS",
+    90,
+)
+
 
 ###############################################################################
 # Database                                                                    #

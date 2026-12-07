@@ -207,13 +207,18 @@ class MessageBuilder:
         seen: bool = False,
         flagged: bool = False,
         processed: bool = False,
+        message_id: str | None = None,
+        no_message_id: bool = False,
     ) -> MailMessage:
         if to is None:
             to = ["tosomeone@somewhere.com"]
 
         email_msg = email.message.EmailMessage()
         # TODO: This does NOT set the UID
-        email_msg["Message-ID"] = str(uuid.uuid4())
+        if not no_message_id:
+            email_msg["Message-ID"] = (
+                message_id if message_id is not None else str(uuid.uuid4())
+            )
         email_msg["Subject"] = subject
         email_msg["From"] = from_
         email_msg["To"] = str(" ,".join(to))

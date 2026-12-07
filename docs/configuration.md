@@ -1628,6 +1628,28 @@ localhost, link-local, or RFC1918 private ranges).
 
     Defaults to true, which allows internal hosts.
 
+#### [`PAPERLESS_EMAIL_DEDUP_RETENTION_DAYS=<int>`](#PAPERLESS_EMAIL_DEDUP_RETENTION_DAYS) {#PAPERLESS_EMAIL_DEDUP_RETENTION_DAYS}
+
+: Number of days a consumed mail is remembered in the per-account
+deduplication ledger. The ledger identifies a mail by its normalized
+Message-ID and a digest of its attachment contents, rather than its IMAP
+UID, so a mail whose UID is rebuilt by the mail provider is still consumed
+only once. Entries older than this retention period stop suppressing mails
+and are removed by the scheduled cleanup.
+
+    Defaults to 90 days.
+
+#### [`PAPERLESS_EMAIL_DEDUP_CLEANUP_CRON=<cron expression>`](#PAPERLESS_EMAIL_DEDUP_CLEANUP_CRON) {#PAPERLESS_EMAIL_DEDUP_CLEANUP_CRON}
+
+: Configures how often expired entries are purged from the mail
+deduplication ledger. The value should be a valid crontab(5) expression
+describing when to run.
+
+: If set to the string "disable", expired ledger entries are not purged
+automatically (they are still ignored once their retention period elapses).
+
+    Defaults to `30 1 * * *` or daily at 01:30.
+
 ### Email OAuth {#email_oauth}
 
 #### [`PAPERLESS_OAUTH_CALLBACK_BASE_URL=<str>`](#PAPERLESS_OAUTH_CALLBACK_BASE_URL) {#PAPERLESS_OAUTH_CALLBACK_BASE_URL}

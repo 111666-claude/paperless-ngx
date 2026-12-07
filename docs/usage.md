@@ -281,7 +281,9 @@ configured via [`PAPERLESS_EMAIL_TASK_CRON`](configuration.md#PAPERLESS_EMAIL_TA
 
 #### Processed Mail
 
-Paperless keeps track of emails it has processed in order to avoid processing the same mail multiple times. This uses the message `UID` provided by the mail server, which should be unique for each message. You can view and manage processed mails from the web UI under Mail > Processed Mails. If you need to re-process a message, you can delete the corresponding processed mail entry, which will allow Paperless-ngx to process the email again the next time the mail fetch task runs.
+Paperless keeps track of emails it has processed in order to avoid processing the same mail multiple times. This primarily uses the message `UID` provided by the mail server, which should be unique for each message. You can view and manage processed mails from the web UI under Mail > Processed Mails. If you need to re-process a message, you can delete the corresponding processed mail entry, which will allow Paperless-ngx to process the email again the next time the mail fetch task runs.
+
+Mail servers occasionally rebuild a mailbox and assign new UIDs to existing messages, which would otherwise cause a mail to be processed a second time. To guard against this, Paperless also keeps a per-account deduplication ledger (visible under Mail > Mail deduplication ledger entries) that identifies a mail independently of its UID, using the normalized `Message-ID` header together with a digest of the attachment contents. The same mail under a new UID is therefore consumed only once, while a mail with different attachment contents or the same mail on a different account is still processed. Ledger entries expire after a configurable retention period (see [`PAPERLESS_EMAIL_DEDUP_RETENTION_DAYS`](configuration.md#PAPERLESS_EMAIL_DEDUP_RETENTION_DAYS)) and expired entries are removed by a scheduled task. A mail whose consumption failed is never marked as deduplicated, so it is retried on the next run.
 
 #### OAuth Email Setup
 

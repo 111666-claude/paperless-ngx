@@ -189,6 +189,7 @@ def make_expected_schedule(
     """
 
     mail_expire = 9.0 * 60.0
+    dedup_cleanup_expire = 23.0 * 60.0 * 60.0
     classifier_expire = 59.0 * 60.0
     index_expire = 23.0 * 60.0 * 60.0
     sanity_expire = ((7.0 * 24.0) - 1.0) * 60.0 * 60.0
@@ -204,6 +205,14 @@ def make_expected_schedule(
             "schedule": crontab(minute=email_minute),
             "options": {
                 "expires": mail_expire,
+                "headers": {"trigger_source": "scheduled"},
+            },
+        },
+        "Purge expired mail deduplication ledger entries": {
+            "task": "paperless_mail.tasks.purge_mail_dedup_ledger",
+            "schedule": crontab(minute="30", hour="1"),
+            "options": {
+                "expires": dedup_cleanup_expire,
                 "headers": {"trigger_source": "scheduled"},
             },
         },
@@ -314,6 +323,7 @@ class TestParseBeatSchedule:
             pytest.param(
                 {
                     "PAPERLESS_EMAIL_TASK_CRON": "disable",
+                    "PAPERLESS_EMAIL_DEDUP_CLEANUP_CRON": "disable",
                     "PAPERLESS_TRAIN_TASK_CRON": "disable",
                     "PAPERLESS_SANITY_TASK_CRON": "disable",
                     "PAPERLESS_INDEX_TASK_CRON": "disable",
@@ -325,6 +335,13 @@ class TestParseBeatSchedule:
                 },
                 {},
                 id="all-disabled",
+            ),
+            pytest.param(
+                {"PAPERLESS_EMAIL_DEDUP_CLEANUP_CRON": "disable"},
+                make_expected_schedule(
+                    disabled={"Purge expired mail deduplication ledger entries"},
+                ),
+                id="dedup-cleanup-disabled",
             ),
         ],
     )

@@ -381,3 +381,133 @@ class ProcessedMail(document_models.ModelWithOwner):
         blank=True,
         editable=False,
     )
+
+
+class MailDedupLedger(document_models.ModelWithOwner):
+    """
+    Per-mail-account, time-limited deduplication ledger keyed on a normalized
+    Message-ID and a digest of the mail's attachment contents.
+
+    Unlike ProcessedMail, which identifies a mail by its IMAP UID within a
+    UIDVALIDITY epoch, this ledger survives a provider rebuilding the mailbox
+    UIDs: the same logical mail presenting a new UID is still recognized and
+    consumed at most once per account. A mail without a usable Message-ID is
+    keyed on its attachment digest alone, which can only match within the same
+    account.
+    """
+
+    class Meta:
+        verbose_name = _("mail deduplication ledger entry")
+        verbose_name_plural = _("mail deduplication ledger entries")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["account", "message_id_digest", "attachment_digest"],
+                name="pm_maildedup_fp_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["account", "attachment_digest"],
+                name="pm_maildedup_att_idx",
+            ),
+            models.Index(fields=["expires_at"], name="pm_maildedup_exp_idx"),
+        ]
+
+    account = models.ForeignKey(
+        MailAccount,
+        null=False,
+        blank=False,
+        on_delete=models.CASCADE,
+        editable=False,
+        related_name="dedup_ledger_entries",
+    )
+
+    # Raw normalized Message-ID, retained for inspection; not part of the
+    # matching key because values can be longer than indexed field limits.
+    message_id = models.CharField(
+        _("Message-ID"),
+        null=False,
+        blank=True,
+        default="",
+        max_length=998,
+        editable=False,
+    )
+
+    # SHA-256 hex digest of the normalized Message-ID, or an empty string when
+    # the mail has no usable Message-ID.
+    message_id_digest = models.CharField(
+        _("Message-ID digest"),
+        null=False,
+        blank=True,
+        default="",
+        max_length=64,
+        editable=False,
+    )
+
+    # SHA-256 hex digest over the ordered, length-prefixed attachment payloads.
+    attachment_digest = models.CharField(
+        _("attachment digest"),
+        null=False,
+        blank=False,
+        max_length=64,
+        editable=False,
+    )
+
+    uid = models.CharField(
+        _("uid"),
+        null=False,
+        blank=False,
+        max_length=256,
+        editable=False,
+    )
+
+    folder = models.CharField(
+        _("folder"),
+        null=False,
+        blank=False,
+        max_length=256,
+        editable=False,
+    )
+
+    subject = models.CharField(
+        _("subject"),
+        null=False,
+        blank=False,
+        max_length=256,
+        editable=False,
+    )
+
+    received = models.DateTimeField(
+        _("received"),
+        null=False,
+        blank=False,
+        editable=False,
+    )
+
+    processed = models.DateTimeField(
+        _("processed"),
+        default=timezone.now,
+        editable=False,
+    )
+
+    expires_at = models.DateTimeField(
+        _("expires at"),
+        null=False,
+        blank=False,
+        editable=False,
+    )
+
+    status = models.CharField(
+        _("status"),
+        null=False,
+        blank=False,
+        max_length=256,
+        editable=False,
+    )
+
+    error = models.TextField(
+        _("error"),
+        null=True,
+        blank=True,
+        editable=False,
+    )
