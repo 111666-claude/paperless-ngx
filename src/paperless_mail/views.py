@@ -41,7 +41,9 @@ from paperless_mail.models import MailAccount
 from paperless_mail.models import MailRule
 from paperless_mail.models import ProcessedMail
 from paperless_mail.oauth import PaperlessMailOAuth2Manager
+from paperless_mail.preview import preview_mail_messages
 from paperless_mail.serialisers import MailAccountSerializer
+from paperless_mail.serialisers import MailRulePreviewRequestSerializer
 from paperless_mail.serialisers import MailRuleSerializer
 from paperless_mail.serialisers import ProcessedMailSerializer
 from paperless_mail.tasks import process_mail_accounts
@@ -251,6 +253,93 @@ class MailRuleViewSet(PassUserMixin, ModelViewSet[MailRule]):
     pagination_class = StandardPagination
     permission_classes = (IsAuthenticated, PaperlessObjectPermissions)
     filter_backends = (PermittedObjectsFilter,)
+
+    @extend_schema(
+        operation_id="mail_rule_preview",
+        request=MailRulePreviewRequestSerializer,
+        description=(
+            "Read-only dry run of the mail rules against supplied message "
+            "metadata (headers, sender and attachment metadata). Returns every "
+            "rule in real priority order with per-condition match/rejection "
+            "reasons, the effective final action and the documents that would be "
+            "queued. The preview never connects to IMAP, marks mail read, "
+            "downloads attachments or creates documents. Rules the caller cannot "
+            "view are returned as redacted placeholders and are not evaluated."
+        ),
+        responses={
+            200: inline_serializer(
+                name="MailRulePreviewResponse",
+                fields={},
+            ),
+            400: OpenApiTypes.STR,
+            403: OpenApiTypes.STR,
+        },
+    )
+    @action(
+        methods=["post"],
+        detail=False,
+        url_path="preview",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+        pagination_class=None,
+    )
+    def preview(self, request):
+        if not request.user.has_perm("paperless_mail.view_mailrule"):
+            return HttpResponseForbidden(
+                "Insufficient permissions to preview mail rules",
+            )
+
+        serializer = MailRulePreviewRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        account = data.get("account")
+        if account is not None:
+            visible_account_ids = set(
+                permitted_object_ids(
+                    request.user,
+                    MailAccount,
+                    "view_mailaccount",
+                ),
+            )
+            if account.pk not in visible_account_ids:
+                return HttpResponseForbidden(
+                    "Insufficient permissions for the selected mail account",
+                )
+
+        rule_qs = (
+            MailRule.objects.select_related(
+                "account",
+                "assign_document_type",
+                "assign_correspondent",
+            )
+            .prefetch_related("assign_tags")
+            .order_by("order", "pk")
+        )
+        if account is not None:
+            rule_qs = rule_qs.filter(account=account)
+
+        # Same visibility boundary as the MailRule list endpoint: owner,
+        # unowned or explicitly granted view via guardian. Non-visible rules
+        # survive only as redacted (id, order) placeholders.
+        visible_rule_ids = set(
+            permitted_object_ids(request.user, MailRule, "view_mailrule"),
+        )
+        visible_rules = [rule for rule in rule_qs if rule.pk in visible_rule_ids]
+        hidden_rules = [
+            {"id": rule.pk, "order": rule.order}
+            for rule in rule_qs
+            if rule.pk not in visible_rule_ids
+        ]
+
+        report = preview_mail_messages(
+            messages=data["messages"],
+            rules=visible_rules,
+            hidden_rules=hidden_rules,
+            account=account,
+            supports_gmail_labels=data.get("supports_gmail_labels", False),
+        )
+        return Response(report)
 
 
 @extend_schema_view(

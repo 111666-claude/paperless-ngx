@@ -279,6 +279,79 @@ different means. These are as follows:
 Paperless is set up to check your mails every 10 minutes. This can be
 configured via [`PAPERLESS_EMAIL_TASK_CRON`](configuration.md#PAPERLESS_EMAIL_TASK_CRON)
 
+#### Rule Preview (read-only dry run)
+
+Before adjusting mail rules, administrators can preview which rule a sample
+message would hit without running the mail fetch task. The
+`POST /api/mail_rules/preview/` endpoint evaluates supplied message metadata
+(mail headers, sender and attachment metadata) against the current rules in the
+same priority order the mail consumer uses (`order` ascending) and returns, for
+every rule:
+
+- whether each filter condition (maximum age, `From`, `To`, `Subject`, `Body`)
+  and each action precondition (unread for _Mark as read_, unflagged for
+  _Flag_, missing keyword/Gmail label for _Tag_) passes, with a stable condition
+  code and a human-readable reason;
+- the attachment filename include/exclude wildcard results and the documents
+  that would be queued (attachments and/or the full `.eml`, depending on the
+  rule's consumption scope);
+- the effective final action (mark read, flag, move, delete or tag, including the
+  target folder/keyword) and the metadata that would be assigned (title source,
+  tags, document type, correspondent projection and owner);
+- the overlap outcome: a higher-priority rule that would queue documents claims
+  the message for later rules, a rule that matches but produces no documents
+  does not claim it (so a later overlapping rule can still match), and
+  `stop_processing` halts the chain exactly as in a real run.
+
+The preview is strictly read-only: it never connects to an IMAP server, marks
+messages read or flagged, downloads attachment payloads, writes `ProcessedMail`
+rows, queues background tasks or creates documents, tags or correspondents.
+Only read-only database queries are made (rule configuration and existing
+processed-mail history). Because attachments are described by metadata only,
+payload MIME sniffing and IMAP folder existence checks are reported as not
+evaluated rather than performed.
+
+The caller needs the `paperless_mail.view_mailrule` permission. Rules the
+caller cannot view (owned by another user and not shared) appear in the ordered
+result as redacted `{"id", "order", "hidden": true}` placeholders and are not
+evaluated, so their filters, action parameters and assignments are never
+returned. Pass an optional `account` id to scope the preview to one mail account
+(the caller must be able to view that account); otherwise all visible rules are
+evaluated.
+
+Example request:
+
+```bash
+curl -u admin:password -X POST http://localhost:8000/api/mail_rules/preview/ \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "account": 1,
+    "messages": [
+      {
+        "uid": "101",
+        "headers": {
+          "From": "Acme Billing <billing@acme.com>",
+          "Subject": "Invoice #1001"
+        },
+        "sender": "billing@acme.com",
+        "subject": "Invoice #1001",
+        "seen": false,
+        "attachments": [
+          {"filename": "invoice-1001.pdf", "content_type": "application/pdf"}
+        ]
+      }
+    ]
+  }'
+```
+
+The response contains an ordered `rules` list, one `messages` entry per input
+message with an `evaluations` trace per rule and a `result` giving the winning
+rule and final action, plus a `summary` and a zero-side-effect `side_effects`
+block. The behavior is covered by
+`src/paperless_mail/tests/test_mail_preview.py`, including a fixed scenario with
+two overlapping rules and three emails that pins priority order, rejection
+reasons, outcomes and the absence of any writes.
+
 #### Processed Mail
 
 Paperless keeps track of emails it has processed in order to avoid processing the same mail multiple times. This uses the message `UID` provided by the mail server, which should be unique for each message. You can view and manage processed mails from the web UI under Mail > Processed Mails. If you need to re-process a message, you can delete the corresponding processed mail entry, which will allow Paperless-ngx to process the email again the next time the mail fetch task runs.

@@ -1,3 +1,5 @@
+from typing import Any
+
 from django.utils.translation import gettext as _
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
@@ -149,6 +151,129 @@ class MailRuleSerializer(OwnedObjectSerializer):
         if value > 36500:  # ~100 years
             raise serializers.ValidationError("Maximum mail age is unreasonably large.")
         return value
+
+
+class MailPreviewAttachmentSerializer(serializers.Serializer[dict[str, Any]]):
+    """Attachment metadata supplied to a read-only rule preview."""
+
+    filename = serializers.CharField(
+        max_length=256,
+        help_text=_("Attachment file name."),
+    )
+    content_type = serializers.CharField(
+        max_length=256,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        help_text=_("Declared MIME type, if known. The real run sniffs the payload."),
+    )
+    disposition = serializers.CharField(
+        max_length=32,
+        required=False,
+        default="attachment",
+        help_text=_("MIME content disposition: 'attachment' or 'inline'."),
+    )
+    size = serializers.IntegerField(required=False, allow_null=True, min_value=0)
+
+
+class MailPreviewMessageSerializer(serializers.Serializer[dict[str, Any]]):
+    """
+    A synthetic mail message described only by metadata.  No message is ever
+    fetched from an IMAP server and no attachment payload is required.
+    """
+
+    message_id = serializers.CharField(
+        max_length=256,
+        required=False,
+        allow_blank=True,
+        help_text=_("Caller-provided stable id used in the preview report."),
+    )
+    uid = serializers.CharField(
+        max_length=256,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        help_text=_("IMAP UID, used for the existing ProcessedMail check."),
+    )
+    folder = serializers.CharField(max_length=256, required=False, default="INBOX")
+    date = serializers.DateTimeField(required=False, allow_null=True)
+    headers = serializers.DictField(
+        child=serializers.CharField(allow_blank=True),
+        required=False,
+        help_text=_(
+            "Mail headers, e.g. {'From': 'A <a@example.com>', 'Subject': '...'}.",
+        ),
+    )
+    sender = serializers.CharField(
+        max_length=256,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        help_text=_("Parsed sender address; falls back to the From header."),
+    )
+    sender_name = serializers.CharField(
+        max_length=256,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
+    to = serializers.CharField(
+        max_length=256,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        help_text=_("Recipient address; falls back to the To header."),
+    )
+    subject = serializers.CharField(
+        max_length=256,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    body = serializers.CharField(required=False, allow_blank=True, default="")
+    seen = serializers.BooleanField(required=False, default=False)
+    flagged = serializers.BooleanField(required=False, default=False)
+    keywords = serializers.ListField(
+        child=serializers.CharField(max_length=256),
+        required=False,
+        help_text=_("IMAP keywords currently set on the message."),
+    )
+    gmail_labels = serializers.ListField(
+        child=serializers.CharField(max_length=256),
+        required=False,
+        help_text=_("Gmail X-GM-LABELS currently set on the message."),
+    )
+    attachments = MailPreviewAttachmentSerializer(many=True, required=False)
+
+
+class MailRulePreviewRequestSerializer(serializers.Serializer[dict[str, Any]]):
+    """Validates the body of a read-only mail rule preview request."""
+
+    account = serializers.PrimaryKeyRelatedField(
+        queryset=MailAccount.objects.all(),
+        required=False,
+        allow_null=True,
+        help_text=_(
+            "Optional mail account whose rules are evaluated. All visible rules otherwise.",
+        ),
+    )
+    messages = MailPreviewMessageSerializer(
+        many=True,
+        allow_empty=False,
+        help_text=_("The fixed sample messages to evaluate (at most 100)."),
+    )
+    supports_gmail_labels = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text=_("Whether the target server advertises X-GM-EXT-1 (Gmail labels)."),
+    )
+
+    def validate_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if len(messages) > 100:
+            raise serializers.ValidationError(
+                _("At most 100 messages can be previewed at once."),
+            )
+        return messages
 
 
 class ProcessedMailSerializer(OwnedObjectSerializer):
