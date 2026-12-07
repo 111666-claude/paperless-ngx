@@ -57,6 +57,7 @@ from django.http import HttpRequest
 from django.http import HttpResponse
 from django.http import HttpResponseBadRequest
 from django.http import HttpResponseForbidden
+from django.http import HttpResponseNotFound
 from django.http import HttpResponseRedirect
 from django.http import HttpResponseServerError
 from django.http import StreamingHttpResponse
@@ -107,6 +108,8 @@ from rest_framework.viewsets import ViewSet
 
 from documents import bulk_edit
 from documents.bulk_download import ArchiveOnlyStrategy
+from documents.bulk_download import BulkDownloadPermissionError
+from documents.bulk_download import BulkDownloadReadError
 from documents.bulk_download import OriginalAndArchiveStrategy
 from documents.bulk_download import OriginalsOnlyStrategy
 from documents.bulk_operations import TRIGGER_SOURCE_OPERATIONS
@@ -4154,6 +4157,7 @@ class StatisticsView(GenericAPIView[Any]):
         responses={
             (HTTPStatus.OK, "application/zip"): OpenApiTypes.BINARY,
             HTTPStatus.FORBIDDEN: None,
+            HTTPStatus.NOT_FOUND: None,
         },
     ),
 )
@@ -4174,13 +4178,25 @@ class BulkDownloadView(DocumentSelectionMixin, GenericAPIView[Any]):
         compression = serializer.validated_data.get("compression")
         content = serializer.validated_data.get("content")
         follow_filename_format = serializer.validated_data.get("follow_formatting")
+        with_verification = serializer.validated_data.get("verify", False)
 
-        if documents.exclude(id__in=permitted_document_ids(request.user)).exists():
+        # A single permission snapshot determines which documents the
+        # archive may attempt to write. When verification is enabled, every
+        # entry is additionally re-checked against live permissions while
+        # writing, so a permission revoked concurrently fails the whole
+        # archive instead of shipping a file the user no longer may view.
+        visible_ids = set(
+            permitted_document_ids(request.user).values_list("pk", flat=True),
+        )
+        if any(document_id not in visible_ids for document_id in ids):
             return HttpResponseForbidden("Insufficient permissions")
         versioned_documents = [
             get_latest_version_for_root(get_root_document(document))
             for document in documents
         ]
+
+        def _still_permitted(document_id: int) -> bool:
+            return permitted_document_ids(request.user).filter(pk=document_id).exists()
 
         if content == "both":
             strategy_class = OriginalAndArchiveStrategy
@@ -4202,12 +4218,31 @@ class BulkDownloadView(DocumentSelectionMixin, GenericAPIView[Any]):
                 strategy = strategy_class(
                     zipf,
                     follow_formatting=follow_filename_format,
+                    with_verification=with_verification,
+                    # Re-check each entry against live permissions: a
+                    # concurrent permission revocation fails the download
+                    # instead of producing a partial archive.
+                    has_permission=_still_permitted if with_verification else None,
                 )
                 for document in versioned_documents:
                     strategy.add_document(document)
+                strategy.write_manifest()
 
             f = temp_path.open("rb")
             temp_path.unlink()
+        except BulkDownloadPermissionError as exc:
+            temp_path.unlink(missing_ok=True)
+            logger.warning(
+                "Bulk download aborted due to a permission check failure: %s",
+                exc,
+            )
+            return HttpResponseForbidden("Insufficient permissions")
+        except BulkDownloadReadError as exc:
+            temp_path.unlink(missing_ok=True)
+            logger.error("Bulk download failed because a file was unreadable: %s", exc)
+            return HttpResponseNotFound(
+                "Archive failed: a document file was missing or unreadable",
+            )
         except Exception:
             temp_path.unlink(missing_ok=True)
             raise

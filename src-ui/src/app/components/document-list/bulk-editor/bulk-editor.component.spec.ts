@@ -1695,6 +1695,7 @@ describe('BulkEditorComponent', () => {
     expect(downloadSpy).toHaveBeenCalledWith(
       { documents: [3, 4] },
       'archive',
+      false,
       false
     )
     //originals
@@ -1704,6 +1705,7 @@ describe('BulkEditorComponent', () => {
     expect(downloadSpy).toHaveBeenCalledWith(
       { documents: [3, 4] },
       'originals',
+      false,
       false
     )
     //both
@@ -1712,6 +1714,7 @@ describe('BulkEditorComponent', () => {
     expect(downloadSpy).toHaveBeenCalledWith(
       { documents: [3, 4] },
       'both',
+      false,
       false
     )
     //formatting
@@ -1720,6 +1723,16 @@ describe('BulkEditorComponent', () => {
     expect(downloadSpy).toHaveBeenCalledWith(
       { documents: [3, 4] },
       'both',
+      true,
+      false
+    )
+    //verification manifest
+    component.downloadForm.get('downloadVerify').patchValue(true)
+    component.downloadSelected()
+    expect(downloadSpy).toHaveBeenCalledWith(
+      { documents: [3, 4] },
+      'both',
+      true,
       true
     )
 

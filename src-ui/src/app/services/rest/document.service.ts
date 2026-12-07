@@ -494,7 +494,8 @@ export class DocumentService extends AbstractPaperlessService<Document> {
   bulkDownload(
     selection: DocumentSelectionQuery,
     content = 'both',
-    useFilenameFormatting: boolean = false
+    useFilenameFormatting: boolean = false,
+    verify: boolean = false
   ) {
     return this.http.post(
       this.getResourceUrl(null, 'bulk_download'),
@@ -502,6 +503,7 @@ export class DocumentService extends AbstractPaperlessService<Document> {
         ...selection,
         content: content,
         follow_formatting: useFilenameFormatting,
+        verify: verify,
       },
       { responseType: 'blob' }
     )

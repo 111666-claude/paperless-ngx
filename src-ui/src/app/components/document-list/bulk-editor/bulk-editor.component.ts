@@ -137,6 +137,7 @@ export class BulkEditorComponent
     downloadFileTypeArchive: new FormControl(true),
     downloadFileTypeOriginals: new FormControl(false),
     downloadUseFormatting: new FormControl(false),
+    downloadVerify: new FormControl(false),
   })
 
   @Input()
@@ -993,7 +994,8 @@ export class BulkEditorComponent
       .bulkDownload(
         this.getSelectionQuery(),
         downloadFileType,
-        this.downloadForm.get('downloadUseFormatting').value
+        this.downloadForm.get('downloadUseFormatting').value,
+        this.downloadForm.get('downloadVerify').value
       )
       .pipe(first())
       .subscribe((result: any) => {

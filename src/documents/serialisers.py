@@ -2519,6 +2519,16 @@ class BulkDownloadSerializer(DocumentSelectionSerializer):
         default=False,
     )
 
+    verify = serializers.BooleanField(
+        default=False,
+        label="Verification manifest",
+        help_text=(
+            "Include a manifest-sha256.json listing every file written to the "
+            "archive with its byte size and SHA-256 digest. Missing or "
+            "unreadable files make the download fail."
+        ),
+    )
+
     def validate_compression(self, compression):
         import zipfile
 

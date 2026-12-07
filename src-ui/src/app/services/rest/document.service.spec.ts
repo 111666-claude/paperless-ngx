@@ -230,6 +230,24 @@ describe(`DocumentService`, () => {
       documents: ids,
       content,
       follow_formatting: useFilenameFormatting,
+      verify: false,
+    })
+  })
+
+  it('should send the verification flag for bulk download', () => {
+    const ids = [1, 2, 3]
+    subscription = service
+      .bulkDownload({ documents: ids }, 'archive', false, true)
+      .subscribe()
+    const req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/bulk_download/`
+    )
+    expect(req.request.method).toEqual('POST')
+    expect(req.request.body).toEqual({
+      documents: ids,
+      content: 'archive',
+      follow_formatting: false,
+      verify: true,
     })
   })
 
