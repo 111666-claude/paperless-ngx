@@ -2294,6 +2294,191 @@ class BulkEditSerializer(
         return attrs
 
 
+def _validate_existing_tag_id_list(tag_ids: list[int], name: str) -> None:
+    if len(tag_ids) != len(set(tag_ids)):
+        raise serializers.ValidationError(
+            f"{name} must be a list of unique tag ids",
+        )
+    existing_count = Tag.objects.filter(id__in=tag_ids).count()
+    if existing_count != len(tag_ids):
+        raise serializers.ValidationError(f"Some tags in {name} don't exist.")
+
+
+class BulkMetadataTagChangesSerializer(serializers.Serializer[dict[str, list[int]]]):
+    add = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        required=False,
+        default=list,
+        help_text="Tag ids to add. Tag hierarchy ancestors are expanded at apply time.",
+    )
+    remove = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        required=False,
+        default=list,
+        help_text="Tag ids to remove. Tag hierarchy descendants are expanded at apply time.",
+    )
+
+    def validate_add(self, value: list[int]) -> list[int]:
+        _validate_existing_tag_id_list(value, "add")
+        return value
+
+    def validate_remove(self, value: list[int]) -> list[int]:
+        _validate_existing_tag_id_list(value, "remove")
+        return value
+
+
+class BulkMetadataChangesSerializer(serializers.Serializer[dict[str, Any]]):
+    """The combined metadata-only change applied atomically to every document."""
+
+    document_type = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        help_text="Document type id to set; null clears it; omitted leaves it unchanged.",
+    )
+    correspondent = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        help_text="Correspondent id to set; null clears it; omitted leaves it unchanged.",
+    )
+    storage_path = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        help_text="Storage path id to set; null clears it; omitted leaves it unchanged.",
+    )
+    tags = BulkMetadataTagChangesSerializer(required=False, allow_null=True)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        for field_name, model in (
+            ("document_type", DocumentType),
+            ("correspondent", Correspondent),
+            ("storage_path", StoragePath),
+        ):
+            value = attrs.get(field_name)
+            if value is not None and not model.objects.filter(pk=value).exists():
+                raise serializers.ValidationError(
+                    {field_name: f"{model.__name__} does not exist"},
+                )
+
+        tag_changes = attrs.get("tags") or {"add": [], "remove": []}
+        attrs["tags"] = tag_changes
+
+        has_classification_change = any(
+            field_name in attrs
+            for field_name in ("document_type", "correspondent", "storage_path")
+        )
+        if (
+            not has_classification_change
+            and not tag_changes["add"]
+            and not tag_changes["remove"]
+        ):
+            raise serializers.ValidationError(
+                "changes must include at least one metadata field to modify "
+                "(document_type, correspondent, storage_path or non-empty tags)",
+            )
+        return attrs
+
+
+class BulkMetadataPreviewSerializer(DocumentListSerializer):
+    changes = BulkMetadataChangesSerializer(required=True)
+
+
+class BulkMetadataConfirmSerializer(BulkMetadataPreviewSerializer):
+    expected_versions = serializers.DictField(
+        child=serializers.CharField(max_length=512),
+        required=True,
+        allow_empty=False,
+        help_text="Map of document id (as a string) to the version token returned by preview.",
+    )
+
+    def validate_expected_versions(self, value: dict[str, str]) -> dict[str, str]:
+        if any(not token for token in value.values()):
+            raise serializers.ValidationError("Version tokens must not be empty.")
+        return value
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        attrs = super().validate(attrs)
+        expected_keys = set(attrs["expected_versions"])
+        requested_keys = {str(document_id) for document_id in attrs["documents"]}
+        if expected_keys != requested_keys:
+            raise serializers.ValidationError(
+                {
+                    "expected_versions": (
+                        "expected_versions must contain exactly one token for each "
+                        "document in documents"
+                    ),
+                },
+            )
+        return attrs
+
+
+class BulkMetadataTaxonomyValueSerializer(serializers.Serializer[dict[str, Any]]):
+    id = serializers.IntegerField(allow_null=True)
+    name = serializers.CharField(allow_null=True)
+
+
+class BulkMetadataTagValueSerializer(serializers.Serializer[dict[str, Any]]):
+    id = serializers.IntegerField()
+    name = serializers.CharField(allow_null=True)
+
+
+class BulkMetadataDocumentStateSerializer(serializers.Serializer[dict[str, Any]]):
+    document_type = BulkMetadataTaxonomyValueSerializer()
+    correspondent = BulkMetadataTaxonomyValueSerializer()
+    storage_path = BulkMetadataTaxonomyValueSerializer()
+    tags = BulkMetadataTagValueSerializer(many=True)
+
+
+class BulkMetadataPermissionSerializer(serializers.Serializer[dict[str, Any]]):
+    can_change = serializers.BooleanField()
+    reason = serializers.CharField()
+
+
+class BulkMetadataPreviewDocumentSerializer(serializers.Serializer[dict[str, Any]]):
+    id = serializers.IntegerField()
+    title = serializers.CharField()
+    version = serializers.CharField()
+    current = BulkMetadataDocumentStateSerializer()
+    proposed = BulkMetadataDocumentStateSerializer()
+    permission = BulkMetadataPermissionSerializer()
+    changed = serializers.BooleanField()
+
+
+class BulkMetadataPreviewResponseSerializer(serializers.Serializer[dict[str, Any]]):
+    documents = BulkMetadataPreviewDocumentSerializer(many=True)
+    changes = serializers.DictField()
+    summary = serializers.DictField()
+
+
+class BulkMetadataConfirmDocumentSerializer(serializers.Serializer[dict[str, Any]]):
+    id = serializers.IntegerField()
+    changed = serializers.BooleanField()
+    version = serializers.CharField()
+    current = BulkMetadataDocumentStateSerializer()
+    permission = BulkMetadataPermissionSerializer()
+
+
+class BulkMetadataConfirmResponseSerializer(serializers.Serializer[dict[str, Any]]):
+    result = serializers.CharField()
+    committed = serializers.BooleanField()
+    documents = BulkMetadataConfirmDocumentSerializer(many=True)
+    updated_document_ids = serializers.ListField(child=serializers.IntegerField())
+    task_id = serializers.CharField(allow_null=True, required=False)
+
+
+class BulkMetadataBlockerSerializer(serializers.Serializer[dict[str, Any]]):
+    document_id = serializers.IntegerField(allow_null=True)
+    code = serializers.CharField()
+    message = serializers.CharField()
+
+
+class BulkMetadataErrorResponseSerializer(serializers.Serializer[dict[str, Any]]):
+    detail = serializers.CharField()
+    errors = BulkMetadataBlockerSerializer(many=True, required=False)
+
+
 class PostDocumentSerializer(serializers.Serializer[dict[str, Any]]):
     created = serializers.DateTimeField(
         label="Created",

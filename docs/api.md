@@ -334,6 +334,93 @@ The following methods are supported:
       to add with empty values.
     - `"remove_custom_fields": [CUSTOM_FIELD_ID]`: custom field ids to remove from the document.
 
+#### Atomic preview and confirm (metadata only)
+
+For a bounded batch of documents (for example a set of contracts that must all
+receive the same classification and tags), the preview/confirm endpoints
+provide all-or-nothing semantics. Unlike `/api/documents/bulk_edit/`, which
+queues one operation that is applied document by document in a background
+task, this flow resolves and displays the complete plan first and commits the
+whole batch in a single transaction after re-validating it.
+
+The operation is limited to metadata fields: `document_type`, `correspondent`,
+`storage_path` and `tags` with `add`/`remove` lists. PDF files, archive files
+and OCR/content are never touched. The legacy `/api/documents/bulk_edit/`
+endpoint and its methods are unchanged.
+
+First call `POST /api/documents/bulk_metadata_preview/` with the document ids
+and the combined change. Classification fields take an id or `null` (to clear
+the value) and may be omitted to leave them unchanged; at least one field or a
+non-empty tag list is required:
+
+```json
+{
+  "documents": [101, 102, 103],
+  "changes": {
+    "document_type": 7,
+    "correspondent": null,
+    "tags": { "add": [12], "remove": [3] }
+  }
+}
+```
+
+The response contains one entry per document (in request order) with:
+
+- `current` and `proposed`: the old and new `document_type`, `correspondent`,
+  `storage_path` (`{ "id": ..., "name": ... }` or `null` values) and `tags`
+  (`{ "id": ..., "name": ... }`);
+- `permission`: `{ "can_change": true, "reason": "superuser|owner|unowned|object_permission" }`
+  describing whether the calling user may edit that document;
+- `version`: an opaque, signed revision token fingerprinting the metadata
+  state this operation can touch (including tag membership);
+- `changed`: whether any field actually differs.
+
+Preview performs no writes and requires view access to every requested
+document.
+
+To commit, call `POST /api/documents/bulk_metadata_confirm/` with the same
+payload plus the `expected_versions` map returned by the preview (keys are
+document ids as strings):
+
+```json
+{
+  "documents": [101, 102, 103],
+  "changes": {
+    "document_type": 7,
+    "tags": { "add": [12], "remove": [3] }
+  },
+  "expected_versions": {
+    "101": "<version token>",
+    "102": "<version token>",
+    "103": "<version token>"
+  }
+}
+```
+
+Inside one transaction with rows locked in a stable order, the confirm
+re-validates:
+
+1. the document set — every id still exists (and the version map covers
+   exactly the requested set);
+2. each document version — the token must match the current metadata, so a
+   concurrent tag or classification change between preview and confirm is
+   detected;
+3. write permissions — the user must still hold `documents.change_document`
+   globally and on every document (owner, unowned or guardian grant).
+
+If any check fails, no document is modified. A stale version or set returns
+`409 Conflict`; a lost permission returns `403 Forbidden` (when both kinds of
+blocker exist the response is `403` and lists every blocker). The error body
+has a `detail` string and an `errors` list of
+`{ "document_id": ..., "code": "not_found|set_mismatch|version_changed|permission_denied", "message": ... }`.
+The client should preview again and show the refreshed values.
+
+On success the response is `{ "result": "OK", "committed": true, "documents": [...], "updated_document_ids": [...], "task_id": ... }`;
+the per-document entries carry the final state and fresh version tokens, and
+the usual search-index update is scheduled after commit. Tag hierarchy
+expansion follows the same rules as `modify_tags`: adding a tag also adds its
+ancestors and removing a tag also removes its descendants.
+
 #### Document-editing operations
 
 Beginning with version 10+, the API supports individual endpoints for document-editing operations (`merge`, `rotate`, `edit_pdf`, etc), thus their documentation can be found in the API spec / viewer. Legacy document-editing methods via `/api/documents/bulk_edit/` are still supported for compatibility, are deprecated and clients should migrate to the individual endpoints before they are removed in a future version.

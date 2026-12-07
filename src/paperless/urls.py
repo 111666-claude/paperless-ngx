@@ -19,6 +19,8 @@ from rest_framework.routers import DefaultRouter
 from documents.views import BulkDownloadView
 from documents.views import BulkEditObjectsView
 from documents.views import BulkEditView
+from documents.views import BulkMetadataConfirmView
+from documents.views import BulkMetadataPreviewView
 from documents.views import ChatStreamingView
 from documents.views import CorrespondentViewSet
 from documents.views import CustomFieldViewSet
@@ -160,6 +162,16 @@ urlpatterns = [
                                 "^bulk_edit/",
                                 BulkEditView.as_view(),
                                 name="bulk_edit",
+                            ),
+                            re_path(
+                                "^bulk_metadata_preview/",
+                                BulkMetadataPreviewView.as_view(),
+                                name="bulk_metadata_preview",
+                            ),
+                            re_path(
+                                "^bulk_metadata_confirm/",
+                                BulkMetadataConfirmView.as_view(),
+                                name="bulk_metadata_confirm",
                             ),
                             re_path(
                                 "^delete/",

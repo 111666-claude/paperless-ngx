@@ -9,6 +9,7 @@ from collections import Counter
 from collections import deque
 from collections.abc import Callable
 from collections.abc import Sequence
+from dataclasses import asdict
 from datetime import datetime
 from datetime import timedelta
 from http import HTTPStatus
@@ -106,6 +107,7 @@ from rest_framework.viewsets import ReadOnlyModelViewSet
 from rest_framework.viewsets import ViewSet
 
 from documents import bulk_edit
+from documents import bulk_metadata
 from documents.bulk_download import ArchiveOnlyStrategy
 from documents.bulk_download import OriginalAndArchiveStrategy
 from documents.bulk_download import OriginalsOnlyStrategy
@@ -202,6 +204,11 @@ from documents.serialisers import AcknowledgeTasksViewSerializer
 from documents.serialisers import BulkDownloadSerializer
 from documents.serialisers import BulkEditObjectsSerializer
 from documents.serialisers import BulkEditSerializer
+from documents.serialisers import BulkMetadataConfirmResponseSerializer
+from documents.serialisers import BulkMetadataConfirmSerializer
+from documents.serialisers import BulkMetadataErrorResponseSerializer
+from documents.serialisers import BulkMetadataPreviewResponseSerializer
+from documents.serialisers import BulkMetadataPreviewSerializer
 from documents.serialisers import CorrespondentSerializer
 from documents.serialisers import CustomFieldSerializer
 from documents.serialisers import DeleteDocumentsSerializer
@@ -3256,6 +3263,123 @@ class BulkEditView(DocumentOperationPermissionMixin):
             return HttpResponseBadRequest(
                 "Error performing bulk edit, check logs for more detail.",
             )
+
+
+@extend_schema_view(
+    post=extend_schema(
+        operation_id="documents_bulk_metadata_preview",
+        description=(
+            "Preview a combined metadata-only change (document type, "
+            "correspondent, storage path and tags) for a bounded set of "
+            "documents. Returns each document's current and proposed values, "
+            "the current user's write permission and a revision token for "
+            "the confirm step. Nothing is written."
+        ),
+        responses={
+            200: BulkMetadataPreviewResponseSerializer,
+            400: BulkMetadataErrorResponseSerializer,
+            403: BulkMetadataErrorResponseSerializer,
+        },
+    ),
+)
+class BulkMetadataPreviewView(DocumentOperationPermissionMixin):
+    """
+    First phase of the atomic preview-and-confirm bulk metadata operation.
+
+    Requires view access to every requested document; the per-document
+    ``permission.can_change`` flag reports whether the confirm phase would
+    currently accept the document.
+    """
+
+    serializer_class = BulkMetadataPreviewSerializer
+
+    def post(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            payload = bulk_metadata.preview_bulk_metadata(
+                user=cast("User", request.user),
+                document_ids=serializer.validated_data["documents"],
+                changes=serializer.validated_data["changes"],
+            )
+        except bulk_metadata.BulkMetadataAccessDenied as exc:
+            return Response(
+                {
+                    "detail": (
+                        "One or more requested documents are not visible to "
+                        "the current user."
+                    ),
+                    "errors": [asdict(blocker) for blocker in exc.blockers],
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        except bulk_metadata.BulkMetadataError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+@extend_schema_view(
+    post=extend_schema(
+        operation_id="documents_bulk_metadata_confirm",
+        description=(
+            "Confirm a previously previewed metadata-only bulk change. "
+            "Re-validates the document set, every document's revision token "
+            "and write permissions inside one transaction; the change is "
+            "committed for all documents or rolled back for none."
+        ),
+        responses={
+            200: BulkMetadataConfirmResponseSerializer,
+            400: BulkMetadataErrorResponseSerializer,
+            403: BulkMetadataErrorResponseSerializer,
+            409: BulkMetadataErrorResponseSerializer,
+        },
+    ),
+)
+class BulkMetadataConfirmView(DocumentOperationPermissionMixin):
+    """
+    Second phase: atomically commit the previewed plan after revalidation.
+    """
+
+    serializer_class = BulkMetadataConfirmSerializer
+
+    def post(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            payload = bulk_metadata.confirm_bulk_metadata(
+                user=cast("User", request.user),
+                document_ids=serializer.validated_data["documents"],
+                changes=serializer.validated_data["changes"],
+                expected_versions=serializer.validated_data["expected_versions"],
+            )
+        except bulk_metadata.BulkMetadataRejected as exc:
+            permission_failure = any(
+                blocker.code == bulk_metadata.BLOCKER_PERMISSION_DENIED
+                for blocker in exc.blockers
+            )
+            return Response(
+                {
+                    "detail": (
+                        "The preview is no longer valid for one or more "
+                        "documents, so the whole batch was left unchanged. "
+                        "Preview again to get fresh values and version tokens."
+                    ),
+                    "errors": [asdict(blocker) for blocker in exc.blockers],
+                },
+                status=(
+                    status.HTTP_403_FORBIDDEN
+                    if permission_failure
+                    else status.HTTP_409_CONFLICT
+                ),
+            )
+
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 @extend_schema_view(
