@@ -515,6 +515,10 @@ def update_document_content_maybe_archive_file(
 
 @shared_task
 def empty_trash(doc_ids=None) -> None:
+    from documents.protected_references import get_protected_references
+    from documents.protected_references import guarded_batch_deletion
+    from documents.protected_references import pending_document_deletion
+
     if doc_ids is None:
         logger.info("Emptying trash of all expired documents")
     documents = (
@@ -528,11 +532,58 @@ def empty_trash(doc_ids=None) -> None:
         )
     )
 
+    cleanup_handler_connected = False
     try:
-        deleted_document_ids = list(documents.values_list("id", flat=True))
-        # Temporarily connect the cleanup handler
-        models.signals.post_delete.connect(cleanup_document_deletion, sender=Document)
-        documents.delete()  # this is effectively a hard delete
+        candidate_ids = list(documents.values_list("id", flat=True))
+
+        # The pending context must be active for every reference check so
+        # symmetrical links among documents hard-deleted together never look
+        # like external blockers.
+        with pending_document_deletion(candidate_ids):
+            # Documents still referenced through protected link fields stay in
+            # the trash. Scheduled emptying runs unattended, so these are
+            # skipped and logged rather than failing the whole batch; an
+            # explicit empty action is rejected up front by the API with the
+            # referencing sources.
+            references = get_protected_references(candidate_ids)
+            protected_ids = {
+                doc_id
+                for reference in references
+                for doc_id in reference["referenced_documents"]
+            }
+            if protected_ids:
+                logger.warning(
+                    "Skipping protected documents still referenced by document "
+                    f"links: {sorted(protected_ids)}",
+                )
+            delete_ids = [
+                doc_id for doc_id in candidate_ids if doc_id not in protected_ids
+            ]
+
+            # Temporarily connect the cleanup handler
+            models.signals.post_delete.connect(
+                cleanup_document_deletion,
+                sender=Document,
+            )
+            cleanup_handler_connected = True
+            # The guarded context holds the batch reference set, skips the
+            # redundant per-instance pre_delete check and locks the rows before
+            # a final validation, so a reference added concurrently cannot
+            # survive the hard delete.
+            with transaction.atomic(), guarded_batch_deletion(delete_ids):
+                locked_ids = list(
+                    Document.deleted_objects.filter(id__in=delete_ids)
+                    .order_by("id")
+                    .select_for_update()
+                    .values_list("id", flat=True),
+                )
+                from documents.protected_references import (
+                    assert_no_protected_references,
+                )
+
+                assert_no_protected_references(locked_ids)
+                Document.deleted_objects.filter(id__in=locked_ids).delete()
+            deleted_document_ids = locked_ids
         logger.info(f"Deleted {len(deleted_document_ids)} documents from trash")
 
         if settings.AUDIT_LOG_ENABLED:
@@ -544,10 +595,11 @@ def empty_trash(doc_ids=None) -> None:
     except Exception as e:  # pragma: no cover
         logger.exception(f"Error while emptying trash: {e}")
     finally:
-        models.signals.post_delete.disconnect(
-            cleanup_document_deletion,
-            sender=Document,
-        )
+        if cleanup_handler_connected:
+            models.signals.post_delete.disconnect(
+                cleanup_document_deletion,
+                sender=Document,
+            )
 
 
 @shared_task

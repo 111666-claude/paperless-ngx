@@ -1367,6 +1367,15 @@ class CustomField(models.Model):
     def __str__(self) -> str:
         return f"{self.name} : {self.data_type}"
 
+    @property
+    def protected_references(self) -> bool:
+        """
+        Whether deletion of documents referenced by this document link field
+        is blocked until the referencing documents remove or re-point their
+        links. Only meaningful for document link fields.
+        """
+        return bool(self.extra_data and self.extra_data.get("protected_references"))
+
 
 class CustomFieldInstance(SoftDeleteModel):
     """

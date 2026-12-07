@@ -44,6 +44,22 @@
             <pngx-input-text i18n-title title="Default Currency" hint="3-character currency code" i18n-hint formControlName="default_currency" placeholder="Use locale" i18n-placeholder autocomplete="off"></pngx-input-text>
           </div>
         }
+        @case (CustomFieldDataType.DocumentLink) {
+          <div class="form-check form-switch my-3">
+            <input
+              class="form-check-input"
+              type="checkbox"
+              role="switch"
+              id="protected_references"
+              formControlName="protected_references">
+            <label class="form-check-label" for="protected_references" i18n>
+              Protected references
+            </label>
+            <small class="d-block text-muted" i18n>
+              When enabled, a referenced document cannot be deleted until every document linking to it through this field removes or re-points the link.
+            </small>
+          </div>
+        }
       }
     </div>
   </div>

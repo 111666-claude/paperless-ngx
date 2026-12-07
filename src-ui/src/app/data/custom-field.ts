@@ -63,6 +63,7 @@ export interface CustomField extends ObjectWithId {
   extra_data?: {
     select_options?: Array<{ label: string; id: string }>
     default_currency?: string
+    protected_references?: boolean
   }
   document_count?: number
 }

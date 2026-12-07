@@ -1505,6 +1505,32 @@ def add_or_update_document_in_llm_index(sender, document, **kwargs):
         update_document_in_llm_index.apply_async(kwargs={"document": document})
 
 
+@receiver(models.signals.pre_delete, sender=Document, weak=False)
+def protect_referenced_documents(
+    sender: Any,
+    instance: Document,
+    **kwargs: Any,
+) -> None:
+    """
+    Block the (soft or hard) deletion of a document while another document
+    that is not being deleted itself references it through a protected
+    document link custom field. The check runs on ``pre_delete`` which fires
+    for both soft deletes and the hard delete performed when emptying the
+    trash, giving every deletion path - including cascades - the same guard.
+
+    Imports are local: this module is imported during app startup while
+    ``documents.protected_references`` imports model-level helpers.
+    """
+    from documents.protected_references import assert_no_protected_references
+    from documents.protected_references import is_batch_deletion_guarded
+
+    # Batch deletions validate the whole set under row locks before deleting,
+    # so the per-instance check here would be a redundant N+1 query.
+    if is_batch_deletion_guarded():
+        return
+    assert_no_protected_references([instance.pk])
+
+
 @receiver(models.signals.post_delete, sender=Document)
 def delete_document_from_llm_index(
     sender: Any,

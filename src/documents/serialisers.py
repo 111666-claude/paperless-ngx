@@ -784,6 +784,31 @@ class CustomFieldSerializer(serializers.ModelSerializer[CustomField]):
             raise serializers.ValidationError(
                 {"error": "extra_data.default_currency must be a 3-character string"},
             )
+
+        # The protected-references constraint only applies to document link
+        # fields; silently drop it elsewhere so it cannot be set on types that
+        # do not reference documents.
+        if "extra_data" in attrs and isinstance(attrs["extra_data"], dict):
+            data_type = attrs.get(
+                "data_type",
+                self.instance.data_type if self.instance is not None else None,
+            )
+            if (
+                data_type != CustomField.FieldDataType.DOCUMENTLINK
+                and "protected_references" in attrs["extra_data"]
+            ):
+                del attrs["extra_data"]["protected_references"]
+            elif (
+                data_type == CustomField.FieldDataType.DOCUMENTLINK
+                and "protected_references" in attrs["extra_data"]
+                and not isinstance(
+                    attrs["extra_data"]["protected_references"],
+                    bool,
+                )
+            ):
+                raise serializers.ValidationError(
+                    {"error": "extra_data.protected_references must be a boolean"},
+                )
         return super().validate(attrs)
 
 
@@ -835,8 +860,26 @@ class CustomFieldInstanceSerializer(serializers.ModelSerializer[CustomFieldInsta
         )
 
         if custom_field.data_type == CustomField.FieldDataType.DOCUMENTLINK:
-            # prior to update so we can look for any docs that are going to be removed
-            bulk_edit.reflect_doclinks(document, custom_field, validated_data["value"])
+            from documents.protected_references import lock_documents_for_doclink_write
+            from documents.protected_references import validate_doclink_targets_exist
+
+            target_ids = validated_data["value"] or []
+            # Lock the referencing document and every target for the duration
+            # of the write, matching the locks taken by deletion transactions
+            # so a concurrent hard delete cannot leave a dangling reference.
+            with lock_documents_for_doclink_write([document.pk, *target_ids]):
+                validate_doclink_targets_exist(target_ids)
+                # prior to update so we can look for any docs that are going to be removed
+                bulk_edit.reflect_doclinks(document, custom_field, target_ids)
+
+                # Actually update or create the instance, providing the value
+                # to fill in the correct attribute based on the type
+                instance, _ = CustomFieldInstance.objects.update_or_create(
+                    document=document,
+                    field=custom_field,
+                    defaults={data_store_name: validated_data["value"]},
+                )
+            return instance
 
         # Actually update or create the instance, providing the value
         # to fill in the correct attribute based on the type

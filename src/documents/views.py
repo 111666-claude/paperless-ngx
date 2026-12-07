@@ -1367,9 +1367,19 @@ class DocumentViewSet(
         return Response({"results": serializer.data, "selection_data": selection_data})
 
     def destroy(self, request, *args, **kwargs):
+        from documents.protected_references import ProtectedDocumentLinkError
+        from documents.protected_references import assert_no_protected_references
+        from documents.protected_references import protected_link_response
         from documents.search import get_backend
 
-        get_backend().remove(self.get_object().pk)
+        document = self.get_object()
+        # Reject up front with the referencing sources instead of letting the
+        # pre_delete guard surface as a generic bad request.
+        try:
+            assert_no_protected_references([document.pk])
+        except ProtectedDocumentLinkError as e:
+            return protected_link_response(e.references)
+        get_backend().remove(document.pk)
         try:
             return super().destroy(request, *args, **kwargs)
         except Exception as e:
@@ -3363,9 +3373,38 @@ class DeleteDocumentsView(DocumentOperationPermissionMixin):
     def post(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        validated_data = serializer.validated_data
+
+        from documents.protected_references import ProtectedDocumentLinkError
+        from documents.protected_references import assert_no_protected_references
+        from documents.protected_references import protected_link_response
+
+        documents = self._resolve_document_ids(
+            user=request.user,
+            validated_data=validated_data,
+        )
+        # Mirror the bulk task's id expansion (root documents take their
+        # versions with them) and reject synchronously with the referencing
+        # sources before a task is queued.
+        root_ids = (
+            Document.objects.filter(id__in=documents, root_document__isnull=True)
+            .values_list("id", flat=True)
+            .distinct()
+        )
+        version_ids = (
+            Document.objects.filter(root_document_id__in=root_ids)
+            .exclude(id__in=documents)
+            .values_list("id", flat=True)
+            .distinct()
+        )
+        try:
+            assert_no_protected_references({*documents, *version_ids})
+        except ProtectedDocumentLinkError as e:
+            return protected_link_response(e.references)
+
         return self._execute_document_action(
             method=bulk_edit.delete,
-            validated_data=serializer.validated_data,
+            validated_data=validated_data,
             operation_label="document delete",
         )
 
@@ -5969,6 +6008,14 @@ class TrashView(ListModelMixin, PassUserMixin):
         elif action == "empty":
             if doc_ids is None:
                 doc_ids = [doc.id for doc in docs]
+            from documents.protected_references import get_protected_references
+            from documents.protected_references import protected_link_response
+
+            references = get_protected_references(doc_ids)
+            if references:
+                # Surface the referencing sources so an administrator can
+                # remove or re-point those links before retrying.
+                return protected_link_response(references)
             empty_trash(doc_ids=doc_ids)
         return Response({"result": "OK", "doc_ids": doc_ids})
 

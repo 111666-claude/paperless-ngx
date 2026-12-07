@@ -356,6 +356,33 @@ def modify_custom_fields(
         if add_custom_fields
         else {}
     )
+
+    # Document link writes take row locks on the referencing and referenced
+    # documents in id order, the same locks deletion transactions take, so a
+    # hard delete cannot race a new reference past its final check. The
+    # surrounding bulk operation already runs inside a transaction.
+    doclink_adds = [
+        (field_id, value)
+        for field_id, value in add_custom_fields
+        if custom_fields_by_id[field_id].data_type
+        == CustomField.FieldDataType.DOCUMENTLINK
+    ]
+    if doclink_adds:
+        from documents.protected_references import validate_doclink_targets_exist
+
+        doclink_lock_ids = {*affected_docs}
+        for _, value in doclink_adds:
+            doclink_lock_ids.update(value or [])
+        list(
+            Document.objects.filter(id__in=doclink_lock_ids)
+            .order_by("id")
+            .select_for_update()
+            .values_list("id", flat=True),
+        )
+        for _, value in doclink_adds:
+            if value:
+                validate_doclink_targets_exist(value)
+
     for field_id, value in add_custom_fields:
         custom_field = custom_fields_by_id[field_id]
         value_field = CustomFieldInstance.TYPE_TO_DATA_STORE_NAME_MAP[
@@ -402,6 +429,9 @@ def modify_custom_fields(
 
 @shared_task
 def delete(doc_ids: list[int]) -> Literal["OK"]:
+    from documents.protected_references import assert_no_protected_references
+    from documents.protected_references import guarded_batch_deletion
+
     try:
         root_ids = (
             Document.objects.filter(id__in=doc_ids, root_document__isnull=True)
@@ -416,7 +446,32 @@ def delete(doc_ids: list[int]) -> Literal["OK"]:
         )
         delete_ids = list({*doc_ids, *version_ids})
 
-        Document.objects.filter(id__in=delete_ids).delete(transaction_id=uuid.uuid4())
+        # Synchronous, structured failure with the list of referencing
+        # documents before any document is moved to the trash. The pre_delete
+        # receiver below remains the final guard for every deletion path.
+        assert_no_protected_references(delete_ids)
+
+        # Hold row locks on every deleted document for the duration of the
+        # deletion: a concurrent protected link write takes the same locks
+        # before validating its targets, so it cannot commit a reference after
+        # this deletion decision was made. The guarded context also tells the
+        # per-instance pre_delete receiver the whole batch is already verified.
+        with (
+            transaction.atomic(),
+            guarded_batch_deletion(delete_ids),
+        ):
+            locked_ids = list(
+                Document.objects.filter(id__in=delete_ids)
+                .order_by("id")
+                .select_for_update()
+                .values_list("id", flat=True),
+            )
+            # Re-check after locking; a reference committed just before the
+            # locks were acquired would otherwise be missed.
+            assert_no_protected_references(locked_ids)
+            Document.objects.filter(id__in=locked_ids).delete(
+                transaction_id=uuid.uuid4(),
+            )
 
         from documents.search import get_backend
 

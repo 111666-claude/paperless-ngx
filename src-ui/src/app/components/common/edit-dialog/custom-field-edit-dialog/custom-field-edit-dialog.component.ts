@@ -129,6 +129,7 @@ export class CustomFieldEditDialogComponent
       extra_data: new FormGroup({
         select_options: new FormArray([]),
         default_currency: new FormControl(null),
+        protected_references: new FormControl(false),
       }),
     })
   }
@@ -140,6 +141,13 @@ export class CustomFieldEditDialogComponent
     ) {
       // Make sure we send all select options, with updated values
       formValues.extra_data.select_options = this._allSelectOptions
+    }
+    if (
+      this.objectForm.get('data_type')?.value !==
+      CustomFieldDataType.DocumentLink
+    ) {
+      // The constraint only applies to document link fields
+      delete formValues.extra_data?.protected_references
     }
     return formValues
   }

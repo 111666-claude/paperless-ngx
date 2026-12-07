@@ -819,6 +819,19 @@ The following custom field types are supported:
 - `Number`: float number e.g. 12.3456
 - `Monetary`: [ISO 4217 currency code](https://en.wikipedia.org/wiki/ISO_4217#List_of_ISO_4217_currency_codes) and a number with exactly two decimals, e.g. USD12.30
 - `Document Link`: reference(s) to other document(s) displayed as links, automatically creates a symmetrical link in reverse
+
+#### Protected document links {#protected-document-links}
+
+A document link field can be marked with **Protected references** when it is created or edited. When enabled,
+a referenced document cannot be moved to the trash or permanently deleted while another document that is not
+being deleted at the same time still links to it through that field.
+
+When a deletion is blocked, the API returns a `409 Conflict` response containing the referencing documents and
+field so an administrator can remove or re-point those links first. Documents deleted together in one batch do
+not block each other. Documents that remain referenced when the trash is automatically emptied are retained in
+the trash and logged, rather than being deleted. Fields without the option keep the default behavior, where
+deleting a document simply leaves any existing links pointing at the removed document.
+
 - `Select`: a pre-defined list of strings from which the user can choose
 
 ## OCR Templates {#ocr-templates}

@@ -109,6 +109,51 @@ describe('CustomFieldEditDialogComponent', () => {
     ).toBe(1)
   })
 
+  it('should initialize the protected references flag on edit', () => {
+    component.dialogMode.set(EditDialogMode.EDIT)
+    component.object = {
+      id: 1,
+      name: 'Links',
+      data_type: CustomFieldDataType.DocumentLink,
+      extra_data: {
+        protected_references: true,
+      },
+    }
+    fixture.detectChanges()
+    component.ngOnInit()
+    expect(
+      component.objectForm.get('extra_data').get('protected_references').value
+    ).toBeTruthy()
+  })
+
+  it('should send the protected references flag in form values', () => {
+    component.dialogMode.set(EditDialogMode.CREATE)
+    fixture.detectChanges()
+    component.ngOnInit()
+    component.objectForm
+      .get('data_type')
+      .setValue(CustomFieldDataType.DocumentLink)
+    component.objectForm
+      .get('extra_data')
+      .get('protected_references')
+      .setValue(true)
+    const formValues = (component as any).getFormValues()
+    expect(formValues.extra_data.protected_references).toBeTruthy()
+  })
+
+  it('should omit the protected references flag for non-document-link fields', () => {
+    component.dialogMode.set(EditDialogMode.CREATE)
+    fixture.detectChanges()
+    component.ngOnInit()
+    component.objectForm.get('data_type').setValue(CustomFieldDataType.String)
+    component.objectForm
+      .get('extra_data')
+      .get('protected_references')
+      .setValue(true)
+    const formValues = (component as any).getFormValues()
+    expect(formValues.extra_data.protected_references).toBeUndefined()
+  })
+
   it('should focus on last select option input', () => {
     const selectOptionInputs = component[
       'selectOptionInputs'
