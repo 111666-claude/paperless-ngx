@@ -354,6 +354,31 @@ operations, using the endpoint: `/api/bulk_edit_objects/`, which requires a json
 }
 ```
 
+## Workflow impact preview
+
+A read-only preview of what a single workflow would do to a set of existing documents is available at
+`POST /api/workflows/{id}/preview/`. The endpoint requires the `documents.view_workflow` permission and a body of:
+
+```json
+{
+  "document_ids": [1, 2, 3],
+  "trigger_type": 5
+}
+```
+
+`trigger_type` must be an existing-document trigger: `2` (document added), `3` (document updated), `4` (scheduled) or
+`5` (manual). Consumption (`1`) is rejected because those documents are not stored yet.
+
+The response reports the matching document ids, per-document match reasons, a before/after diff of the metadata that
+would change, any side-effecting actions that would run (without running them), and the documents that were excluded
+because the caller cannot view them or because they do not exist. Nothing is written: no metadata is saved, no
+`WorkflowRun` is created and no consumption, OCR, email, webhook or background task is triggered.
+
+The response also contains a `fingerprint` of the workflow's current rules and a `confirmation_token`. The token can
+be checked at `POST /api/workflows/{id}/preview/confirm/` with the same `document_ids` and `trigger_type`. It returns
+`{"valid": true}` while the rules, document set and trigger type are unchanged, and HTTP `409` with `{"valid": false}`
+once any trigger, action or the workflow order/priority changes.
+
 ## API Versioning
 
 The REST API is versioned.

@@ -243,6 +243,10 @@ from documents.serialisers import TaskSummarySerializer
 from documents.serialisers import TrashSerializer
 from documents.serialisers import UiSettingsViewSerializer
 from documents.serialisers import WorkflowActionSerializer
+from documents.serialisers import WorkflowPreviewConfirmResponseSerializer
+from documents.serialisers import WorkflowPreviewConfirmSerializer
+from documents.serialisers import WorkflowPreviewRequestSerializer
+from documents.serialisers import WorkflowPreviewResponseSerializer
 from documents.serialisers import WorkflowSerializer
 from documents.serialisers import WorkflowTriggerSerializer
 from documents.signals import document_updated
@@ -263,6 +267,9 @@ from documents.versioning import latest_version_content_prefetch
 from documents.versioning import resolve_effective_document
 from documents.versioning import resolve_requested_version_for_root
 from documents.versioning import versions_newest_first
+from documents.workflows.preview import PreviewTokenError
+from documents.workflows.preview import preview_workflow
+from documents.workflows.preview import validate_confirmation_token
 from paperless import version
 from paperless.celery import app as celery_app
 from paperless.config import AIConfig
@@ -5501,6 +5508,96 @@ class WorkflowViewSet(ModelViewSet[Workflow]):
             ),
         )
     )
+
+    @extend_schema(
+        request=WorkflowPreviewRequestSerializer,
+        responses={200: WorkflowPreviewResponseSerializer},
+        description=(
+            "Read-only impact preview: evaluate this workflow's current rules "
+            "against the given documents and report match reasons and the "
+            "metadata that would change. Nothing is consumed, parsed, OCRed, "
+            "saved, emailed or queued. Only documents the caller may view are "
+            "included. The returned confirmation_token is bound to the "
+            "workflow's current rules and is rejected once any rule changes."
+        ),
+    )
+    @action(
+        methods=["post"],
+        detail=True,
+        url_path="preview",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+        pagination_class=None,
+    )
+    def preview(self, request, pk=None):
+        if not request.user.has_perm("documents.view_workflow"):
+            return HttpResponseForbidden(
+                "Insufficient permissions to preview workflows",
+            )
+        workflow = self.get_object()
+
+        serializer = WorkflowPreviewRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = preview_workflow(
+            workflow=workflow,
+            document_ids=serializer.validated_data["document_ids"],
+            trigger_type=serializer.validated_data["trigger_type"],
+            user=request.user,
+        )
+        return Response(result)
+
+    @extend_schema(
+        request=WorkflowPreviewConfirmSerializer,
+        responses={
+            200: WorkflowPreviewConfirmResponseSerializer,
+            409: WorkflowPreviewConfirmResponseSerializer,
+        },
+        description=(
+            "Validate a confirmation token from a previous preview. Returns "
+            "200 with valid=true while the workflow's rules, the document set "
+            "and the trigger type are unchanged, and 409 when the token is "
+            "stale or invalid. Read-only: validation writes nothing."
+        ),
+    )
+    @action(
+        methods=["post"],
+        detail=True,
+        url_path="preview/confirm",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+        pagination_class=None,
+    )
+    def preview_confirm(self, request, pk=None):
+        if not request.user.has_perm("documents.view_workflow"):
+            return HttpResponseForbidden(
+                "Insufficient permissions to preview workflows",
+            )
+        workflow = self.get_object()
+
+        serializer = WorkflowPreviewConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            body = validate_confirmation_token(
+                serializer.validated_data["confirmation_token"],
+                workflow,
+                document_ids=serializer.validated_data["document_ids"],
+                trigger_type=serializer.validated_data["trigger_type"],
+            )
+        except PreviewTokenError as exc:
+            return Response(
+                {"valid": False, "reason": str(exc)},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response(
+            {
+                "valid": True,
+                "workflow_id": workflow.pk,
+                "fingerprint": body["fingerprint"],
+                "issued_at": body["issued_at"],
+            },
+        )
 
 
 class CustomFieldViewSet(PermissionsAwareDocumentCountMixin, ModelViewSet[CustomField]):

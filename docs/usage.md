@@ -595,6 +595,27 @@ only if the document matches its trigger filters.
 Manual runs happen in the background. As with scheduled workflows, the document list is not refreshed automatically when
 they finish, so you may need to reload the list to see the results.
 
+#### Previewing a workflow's impact {#workflow-impact-preview}
+
+Before disabling or running a workflow, you can request a read-only impact preview to see which documents its current
+rules would match and how their metadata would change. A preview:
+
+- evaluates the workflow's current triggers, filters and action order against a set of existing documents without
+  consuming, parsing or OCRing anything and without saving any changes — no `WorkflowRun` is recorded;
+- reports, per matching document, the trigger that matched and why, and a before/after diff of the metadata that
+  assignment and removal actions would change (title, correspondent, document type, storage path, owner, tags,
+  permissions and custom fields). Actions with side effects (email, webhook, password removal, move to trash, remote
+  OCR, AI suggestions) are listed for awareness but never executed;
+- only includes documents the requesting user is allowed to view. Inaccessible, deleted or unknown ids are reported
+  separately rather than silently dropped;
+- returns a fingerprint of the workflow's rules and a confirmation token bound to that fingerprint, the document set
+  and the trigger type. If any trigger, action or the workflow priority changes, the fingerprint changes and every
+  previously issued token is rejected, so an old preview can never be mistaken for a fresh one.
+
+Previews are available through the REST API at `POST /api/workflows/{id}/preview/`, with token validation at
+`POST /api/workflows/{id}/preview/confirm/`. Consumption-started triggers cannot be previewed because the documents
+they would act on do not exist yet.
+
 ### Workflow Actions
 
 #### Types {#workflow-action-types}

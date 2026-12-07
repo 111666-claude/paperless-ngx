@@ -3696,6 +3696,121 @@ class WorkflowSerializer(serializers.ModelSerializer[Workflow]):
         return instance
 
 
+class WorkflowPreviewRequestSerializer(serializers.Serializer[dict[str, Any]]):
+    """
+    Validates the body of a read-only workflow impact preview request.
+    """
+
+    document_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        allow_empty=False,
+        help_text=_("The documents to evaluate the workflow against."),
+    )
+    trigger_type = serializers.ChoiceField(
+        choices=[
+            WorkflowTrigger.WorkflowTriggerType.DOCUMENT_ADDED,
+            WorkflowTrigger.WorkflowTriggerType.DOCUMENT_UPDATED,
+            WorkflowTrigger.WorkflowTriggerType.SCHEDULED,
+            WorkflowTrigger.WorkflowTriggerType.MANUAL,
+        ],
+        help_text=_(
+            "The trigger context to evaluate. Consumption previews are not "
+            "supported because consumption documents are not yet stored.",
+        ),
+    )
+
+    def validate_document_ids(self, document_ids: list[int]) -> list[int]:
+        # Deduplicate while preserving a predictable order.
+        return sorted(set(document_ids))
+
+    def validate_trigger_type(self, trigger_type):
+        # ChoiceField may return the IntegerChoices member; normalize to the
+        # plain integer the preview module and tokens work with.
+        return int(trigger_type)
+
+
+class WorkflowPreviewConfirmSerializer(serializers.Serializer[dict[str, Any]]):
+    """
+    Validates a confirmation token against the workflow's current rules.
+    """
+
+    confirmation_token = serializers.CharField(
+        required=True,
+        help_text=_(
+            "The confirmation token returned by a previous preview request.",
+        ),
+    )
+    document_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        allow_empty=False,
+    )
+    trigger_type = serializers.ChoiceField(
+        choices=[
+            WorkflowTrigger.WorkflowTriggerType.DOCUMENT_ADDED,
+            WorkflowTrigger.WorkflowTriggerType.DOCUMENT_UPDATED,
+            WorkflowTrigger.WorkflowTriggerType.SCHEDULED,
+            WorkflowTrigger.WorkflowTriggerType.MANUAL,
+        ],
+    )
+
+    def validate_document_ids(self, document_ids: list[int]) -> list[int]:
+        return sorted(set(document_ids))
+
+    def validate_trigger_type(self, trigger_type):
+        return int(trigger_type)
+
+
+class WorkflowPreviewTriggerResultSerializer(
+    serializers.Serializer[dict[str, Any]],
+):
+    trigger_id = serializers.IntegerField(allow_null=True)
+    matched = serializers.BooleanField()
+    reason = serializers.CharField()
+
+
+class WorkflowPreviewSideEffectSerializer(serializers.Serializer[dict[str, Any]]):
+    action_id = serializers.IntegerField()
+    type = serializers.IntegerField()
+    description = serializers.CharField()
+
+
+class WorkflowPreviewDocumentSerializer(serializers.Serializer[dict[str, Any]]):
+    document_id = serializers.IntegerField()
+    match_reasons = WorkflowPreviewTriggerResultSerializer(many=True)
+    # Field name -> {"before": ..., "after": ...}; only changed fields appear.
+    metadata_changes = serializers.DictField(child=serializers.DictField())
+    side_effect_actions = WorkflowPreviewSideEffectSerializer(many=True)
+
+
+class WorkflowPreviewExcludedSerializer(serializers.Serializer[dict[str, Any]]):
+    document_id = serializers.IntegerField()
+    reason = serializers.CharField()
+
+
+class WorkflowPreviewResponseSerializer(serializers.Serializer[dict[str, Any]]):
+    workflow_id = serializers.IntegerField()
+    workflow_name = serializers.CharField()
+    trigger_type = serializers.IntegerField()
+    fingerprint = serializers.CharField()
+    confirmation_token = serializers.CharField()
+    requested_document_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+    )
+    matched_document_ids = serializers.ListField(child=serializers.IntegerField())
+    documents = WorkflowPreviewDocumentSerializer(many=True)
+    excluded_documents = WorkflowPreviewExcludedSerializer(many=True)
+
+
+class WorkflowPreviewConfirmResponseSerializer(
+    serializers.Serializer[dict[str, Any]],
+):
+    valid = serializers.BooleanField()
+    workflow_id = serializers.IntegerField(required=False)
+    fingerprint = serializers.CharField(required=False)
+    issued_at = serializers.CharField(required=False)
+    reason = serializers.CharField(required=False)
+
+
 class TrashSerializer(SerializerWithPerms):
     documents = serializers.ListField(
         required=False,
