@@ -855,6 +855,11 @@ class CustomFieldQueryFilter(Filter):
 class DocumentFilterSet(FilterSet):
     has_duplicates = BooleanFilter(method="filter_has_duplicates")
 
+    legal_hold = BooleanFilter(
+        label="Legal hold",
+        field_name="legal_hold",
+    )
+
     def __init__(self, *args: Any, user: Any = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._user = user

@@ -393,6 +393,58 @@ class Document(SoftDeleteModel, ModelWithOwner):  # type: ignore[django-manager-
         help_text=_("Optional short label for a document version."),
     )
 
+    # Legal hold (litigation preservation). A document with an active legal
+    # hold is never permanently destroyed by trash cleanup, neither by the
+    # scheduled automatic purge nor by a manual "empty trash" request. The
+    # status is only changed by administrators; the reason and the
+    # administrator who released the hold are retained for audit purposes.
+    legal_hold = models.BooleanField(
+        _("legal hold"),
+        default=False,
+        db_index=True,
+        help_text=_(
+            "Active legal preservation status. While set, the document is "
+            "skipped by automatic and manual permanent trash deletion.",
+        ),
+    )
+
+    legal_hold_reason = models.TextField(
+        _("legal hold reason"),
+        blank=True,
+        default="",
+        help_text=_("The reason the legal hold was placed."),
+    )
+
+    legal_hold_set_by = models.ForeignKey(
+        User,
+        blank=True,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="documents_legal_hold_set",
+        verbose_name=_("legal hold set by"),
+    )
+
+    legal_hold_set_at = models.DateTimeField(
+        _("legal hold set at"),
+        blank=True,
+        null=True,
+    )
+
+    legal_hold_released_by = models.ForeignKey(
+        User,
+        blank=True,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="documents_legal_hold_released",
+        verbose_name=_("legal hold released by"),
+    )
+
+    legal_hold_released_at = models.DateTimeField(
+        _("legal hold released at"),
+        blank=True,
+        null=True,
+    )
+
     class Meta:
         ordering = ("-created",)
         verbose_name = _("document")
@@ -617,6 +669,47 @@ class Document(SoftDeleteModel, ModelWithOwner):  # type: ignore[django-manager-
             transaction_id=transaction_id,
             **kwargs,
         )
+
+    def set_legal_hold(self, reason: str, user: User | None = None) -> "Document":
+        """
+        Place (or renew) the administrator legal hold on this document.
+
+        Persists the reason and the administrator who imposed the hold.
+        Soft deletion and restoration never touch these fields, so the hold
+        survives moving the document to and from the trash.
+        """
+        from documents.legal_hold import set_legal_hold
+
+        return set_legal_hold(self, reason=reason, user=user)
+
+    def release_legal_hold(self, user: User | None = None) -> "Document":
+        """
+        Release the active legal hold, recording the administrator who did so.
+
+        The document then becomes eligible for trash cleanup under the usual
+        expiry rules based on its original ``deleted_at`` timestamp.
+        """
+        from documents.legal_hold import release_legal_hold
+
+        return release_legal_hold(self, user=user)
+
+    @property
+    def is_legally_held(self) -> bool:
+        """
+        Whether this document itself, or its root document for a version, is
+        under an active legal hold.
+        """
+        if self.legal_hold:
+            return True
+        if self.root_document_id is None:
+            return False
+        # The root may itself be in the trash, so use the global manager.
+        root = (
+            Document.global_objects.filter(pk=self.root_document_id)
+            .only("legal_hold")
+            .first()
+        )
+        return bool(root is not None and root.legal_hold)
 
 
 class SavedView(ModelWithOwner):

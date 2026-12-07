@@ -97,6 +97,7 @@ from rest_framework.mixins import DestroyModelMixin
 from rest_framework.mixins import ListModelMixin
 from rest_framework.mixins import RetrieveModelMixin
 from rest_framework.mixins import UpdateModelMixin
+from rest_framework.permissions import IsAdminUser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -149,6 +150,9 @@ from documents.filters import StoragePathFilterSet
 from documents.filters import TagFilterSet
 from documents.filters import TitleContentFilter
 from documents.filters import WorkflowFilterSet
+from documents.legal_hold import LegalHoldError
+from documents.legal_hold import release_legal_hold
+from documents.legal_hold import set_legal_hold
 from documents.mail import EmailAttachment
 from documents.mail import send_email
 from documents.matching import match_correspondents
@@ -213,6 +217,7 @@ from documents.serialisers import DocumentVersionLabelSerializer
 from documents.serialisers import DocumentVersionSerializer
 from documents.serialisers import EditPdfDocumentsSerializer
 from documents.serialisers import EmailSerializer
+from documents.serialisers import LegalHoldStatusSerializer
 from documents.serialisers import MergeDocumentsAsVersionsSerializer
 from documents.serialisers import MergeDocumentsSerializer
 from documents.serialisers import NoteCreateSerializer
@@ -1381,6 +1386,98 @@ class DocumentViewSet(
             return HttpResponseBadRequest(
                 "Error deleting document, check logs for more detail.",
             )
+
+    def _get_legal_hold_document(self, pk: int | str) -> Document:
+        # The document may still be active or already in the trash, and the
+        # default Document.objects manager excludes trashed rows.
+        document = (
+            Document.global_objects.select_related(
+                "legal_hold_set_by",
+                "legal_hold_released_by",
+                "owner",
+            )
+            .filter(pk=pk)
+            .first()
+        )
+        if document is None:
+            raise Http404("Document not found")
+        return document
+
+    @staticmethod
+    def _require_legal_hold_admin(request: Request) -> None:
+        # Legal hold is an administrator-only status; the action-level
+        # IsAdminUser permission already enforces this, but an explicit check
+        # keeps the guarantee independent of the viewset permission chain.
+        if not getattr(request.user, "is_staff", False):
+            raise PermissionDenied(
+                _("Only administrators may set or release a legal hold."),
+            )
+
+    @action(
+        detail=True,
+        methods=["post", "delete"],
+        url_path="legal_hold",
+        permission_classes=(IsAuthenticated, IsAdminUser),
+    )
+    def legal_hold(self, request: Request, pk: int | None = None) -> Response:
+        """
+        Manage the administrator legal hold for a single document.
+
+        * ``POST`` with ``{"reason": "..."}`` places (or renews) the hold and
+          records the reason and the administrator who set it.
+        * ``DELETE`` releases the hold and records the administrator who
+          released it.
+
+        Only staff/administrators may change the status. Held documents remain
+        subject to ordinary soft deletion/restoration, but permanent trash
+        cleanup skips them until the hold is released.
+        """
+        self._require_legal_hold_admin(request)
+        document = self._get_legal_hold_document(pk)
+
+        if request.method == "DELETE":
+            release_legal_hold(document, user=request.user)
+        else:
+            reason = request.data.get("reason") if request.data is not None else None
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValidationError(
+                    {
+                        "reason": [
+                            _("A non-empty reason is required to place a legal hold."),
+                        ],
+                    },
+                )
+            try:
+                set_legal_hold(document, reason=reason, user=request.user)
+            except LegalHoldError as exc:
+                raise ValidationError({"reason": [str(exc)]}) from exc
+
+        document.refresh_from_db()
+        return Response(
+            LegalHoldStatusSerializer(
+                document,
+                context=self.get_serializer_context(),
+            ).data,
+        )
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="legal_hold/release",
+        permission_classes=(IsAuthenticated, IsAdminUser),
+    )
+    def legal_hold_release(self, request: Request, pk: int | None = None) -> Response:
+        """Release the administrator legal hold for a single document."""
+        self._require_legal_hold_admin(request)
+        document = self._get_legal_hold_document(pk)
+        release_legal_hold(document, user=request.user)
+        document.refresh_from_db()
+        return Response(
+            LegalHoldStatusSerializer(
+                document,
+                context=self.get_serializer_context(),
+            ).data,
+        )
 
     @staticmethod
     def original_requested(request):
@@ -5969,7 +6066,16 @@ class TrashView(ListModelMixin, PassUserMixin):
         elif action == "empty":
             if doc_ids is None:
                 doc_ids = [doc.id for doc in docs]
-            empty_trash(doc_ids=doc_ids)
+            cleanup_result = empty_trash(doc_ids=doc_ids)
+            return Response(
+                {
+                    "result": "OK",
+                    "doc_ids": doc_ids,
+                    "deleted_count": cleanup_result["deleted_count"],
+                    "skipped_count": cleanup_result["skipped_count"],
+                    "skipped_documents": cleanup_result["skipped_ids"],
+                },
+            )
         return Response({"result": "OK", "doc_ids": doc_ids})
 
 

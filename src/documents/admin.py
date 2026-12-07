@@ -1,5 +1,7 @@
 from django.conf import settings
 from django.contrib import admin
+from django.utils import timezone
+from django.utils.translation import gettext_lazy as _
 from guardian.admin import GuardedModelAdmin
 
 from documents.models import Correspondent
@@ -66,16 +68,28 @@ class DocumentAdmin(GuardedModelAdmin):
         "archive_checksum",
         "original_filename",
         "deleted_at",
+        "legal_hold_set_by",
+        "legal_hold_set_at",
+        "legal_hold_released_by",
+        "legal_hold_released_at",
     )
 
     list_display_links = ("title",)
 
-    list_display = ("id", "title", "mime_type", "filename", "archive_filename")
+    list_display = (
+        "id",
+        "title",
+        "legal_hold",
+        "mime_type",
+        "filename",
+        "archive_filename",
+    )
 
     list_filter = (
         ("mime_type"),
         ("archive_serial_number", admin.EmptyFieldListFilter),
         ("archive_filename", admin.EmptyFieldListFilter),
+        ("legal_hold", admin.BooleanFieldListFilter),
     )
 
     filter_horizontal = ("tags",)
@@ -83,6 +97,8 @@ class DocumentAdmin(GuardedModelAdmin):
     ordering = ["-id"]
 
     date_hierarchy = "created"
+
+    actions = ("place_legal_hold", "release_legal_hold")
 
     def has_add_permission(self, request):
         return False
@@ -115,8 +131,53 @@ class DocumentAdmin(GuardedModelAdmin):
     def save_model(self, request, obj, form, change):
         from documents.search import get_backend
 
+        # Record who imposed or released the hold when the checkbox is toggled
+        # directly in the admin change form. The dedicated admin actions and the
+        # API go through the same transition service.
+        previous_hold = False
+        if change and obj.pk:
+            previous = (
+                Document.global_objects.filter(pk=obj.pk).only("legal_hold").first()
+            )
+            previous_hold = previous.legal_hold if previous is not None else False
+
+        if obj.legal_hold and not previous_hold:
+            obj.legal_hold_set_by = request.user
+            obj.legal_hold_set_at = timezone.now()
+            obj.legal_hold_released_by = None
+            obj.legal_hold_released_at = None
+        elif not obj.legal_hold and previous_hold:
+            obj.legal_hold_released_by = request.user
+            obj.legal_hold_released_at = timezone.now()
+
         get_backend().add_or_update(obj)
         super().save_model(request, obj, form, change)
+
+    @admin.action(description=_("Place legal hold"))
+    def place_legal_hold(self, request, queryset):
+        count = 0
+        for document in queryset:
+            document.set_legal_hold(
+                reason=_("Legal hold placed from the Django admin."),
+                user=request.user,
+            )
+            count += 1
+        self.message_user(
+            request,
+            _("Placed a legal hold on %(count)d document(s).") % {"count": count},
+        )
+
+    @admin.action(description=_("Release legal hold"))
+    def release_legal_hold(self, request, queryset):
+        count = 0
+        for document in queryset:
+            if document.legal_hold:
+                document.release_legal_hold(user=request.user)
+                count += 1
+        self.message_user(
+            request,
+            _("Released the legal hold on %(count)d document(s).") % {"count": count},
+        )
 
 
 class RuleInline(admin.TabularInline):

@@ -944,6 +944,46 @@ to 30 days. Until the file is actually deleted (e.g. the trash is emptied), all 
 Additionally you may configure a directory where deleted files are moved to when the trash is emptied with [`PAPERLESS_EMPTY_TRASH_DIR`](configuration.md#PAPERLESS_EMPTY_TRASH_DIR).
 Note that the empty trash directory only stores the original file, the archive file and all database information is permanently removed once a document is fully deleted.
 
+### Legal hold {#legal-hold}
+
+Administrators can place a **legal hold** (litigation preservation) on an individual document. A held document is protected from permanent destruction:
+
+- Deleting a held document still moves it to the trash exactly like any other document.
+- The scheduled automatic trash cleanup and a manual "empty trash" / permanent-delete request both skip held documents (and versions whose root document is held). The cleanup result reports the number of skipped documents (`skipped_count` and `skipped_documents` in the trash API response, and in the `empty_trash` task result / logs).
+- Restoring a document from the trash does not clear its legal hold.
+- Releasing the hold clears the active status and records the administrator who released it (along with the original reason). The document then becomes eligible for cleanup under the usual [`PAPERLESS_EMPTY_TRASH_DELAY`](configuration.md#PAPERLESS_EMPTY_TRASH_DELAY) expiry rules based on its original deletion time.
+
+Only staff/administrators (`is_staff`, including superusers) can set or release a hold; other authenticated users receive `403 Forbidden`. The hold state (active flag, reason, who set it and when, and who released it and when) is exposed read-only in the document and trash API serializers as `legal_hold`, `legal_hold_reason`, `legal_hold_set_by`, `legal_hold_set_at`, `legal_hold_released_by`, and `legal_hold_released_at`.
+
+Hold status can be managed from the Django admin (the **Documents** admin list shows a _Legal hold_ column and filter, with _Place legal hold_ / _Release legal hold_ actions that record the acting administrator) or via the API:
+
+```bash
+# Place a hold (reason is required)
+curl -X POST https://paperless.example.com/api/documents/123/legal_hold/ \
+  -H "Authorization: Token <token>" -H "Content-Type: application/json" \
+  -d '{"reason": "Litigation preservation, case #469"}'
+
+# Release the hold
+curl -X DELETE https://paperless.example.com/api/documents/123/legal_hold/ \
+  -H "Authorization: Token <token>"
+
+# Equivalent POST release action
+curl -X POST https://paperless.example.com/api/documents/123/legal_hold/release/ \
+  -H "Authorization: Token <token>"
+```
+
+A manual trash empty that includes held documents reports the skipped count, for example:
+
+```json
+{
+  "result": "OK",
+  "doc_ids": [123, 124],
+  "deleted_count": 1,
+  "skipped_count": 1,
+  "skipped_documents": [123]
+}
+```
+
 ## Best practices {#basic-searching}
 
 Paperless offers a couple tools that help you organize your document

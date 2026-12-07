@@ -41,6 +41,7 @@ from documents.data_models import StoredBarcode
 from documents.double_sided import CollatePlugin
 from documents.file_handling import create_source_path_directory
 from documents.file_handling import generate_unique_filename
+from documents.legal_hold import legal_hold_protected_q
 from documents.matching import prefilter_documents_by_workflowtrigger
 from documents.models import Correspondent
 from documents.models import CustomFieldInstance
@@ -514,26 +515,69 @@ def update_document_content_maybe_archive_file(
 
 
 @shared_task
-def empty_trash(doc_ids=None) -> None:
+def empty_trash(doc_ids=None) -> dict[str, int | list[int]]:
+    """
+    Permanently delete trashed documents.
+
+    With ``doc_ids=None`` only documents whose ``deleted_at`` is older than
+    ``settings.EMPTY_TRASH_DELAY`` are considered (the scheduled automatic
+    cleanup). With explicit ``doc_ids`` the given trashed documents are deleted
+    immediately (manual "empty trash" / permanent delete of selected docs).
+
+    Documents under an active legal hold (and versions whose root document is
+    held) are always skipped in both modes. The returned summary reports the
+    deleted and skipped counts/ids so callers can surface the skipped count.
+    """
     if doc_ids is None:
         logger.info("Emptying trash of all expired documents")
-    documents = (
-        Document.deleted_objects.filter(id__in=doc_ids)
-        if doc_ids is not None
-        else Document.deleted_objects.filter(
+        candidates = Document.deleted_objects.filter(
             deleted_at__lt=timezone.localtime(timezone.now())
             - datetime.timedelta(
                 days=settings.EMPTY_TRASH_DELAY,
             ),
         )
-    )
+    else:
+        candidates = Document.deleted_objects.filter(id__in=doc_ids)
+
+    summary: dict[str, int | list[int]] = {
+        "deleted_count": 0,
+        "skipped_count": 0,
+        "deleted_ids": [],
+        "skipped_ids": [],
+    }
 
     try:
-        deleted_document_ids = list(documents.values_list("id", flat=True))
+        # Legal-held documents are protected from permanent destruction,
+        # regardless of expiry age or whether deletion was requested manually.
+        skipped_ids = list(
+            candidates.filter(legal_hold_protected_q()).values_list(
+                "id",
+                flat=True,
+            ),
+        )
+        deletable = candidates.exclude(legal_hold_protected_q())
+        deleted_document_ids = list(deletable.values_list("id", flat=True))
+
+        summary["skipped_ids"] = skipped_ids
+        summary["skipped_count"] = len(skipped_ids)
+        summary["deleted_ids"] = deleted_document_ids
+        summary["deleted_count"] = len(deleted_document_ids)
+
+        if skipped_ids:
+            logger.warning(
+                "Skipping %s legally held document(s) during trash empty: %s",
+                len(skipped_ids),
+                skipped_ids,
+            )
+
         # Temporarily connect the cleanup handler
         models.signals.post_delete.connect(cleanup_document_deletion, sender=Document)
-        documents.delete()  # this is effectively a hard delete
-        logger.info(f"Deleted {len(deleted_document_ids)} documents from trash")
+        deletable.delete()  # this is effectively a hard delete
+        logger.info(
+            "Deleted %s documents from trash; skipped %s legally held document(s)",
+            len(deleted_document_ids),
+            len(skipped_ids),
+        )
 
         if settings.AUDIT_LOG_ENABLED:
             # Delete the audit log entries for documents that dont exist anymore
@@ -548,6 +592,8 @@ def empty_trash(doc_ids=None) -> None:
             cleanup_document_deletion,
             sender=Document,
         )
+
+    return summary
 
 
 @shared_task

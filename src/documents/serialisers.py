@@ -1260,8 +1260,22 @@ class DocumentSerializer(
             "mime_type",
             "root_document",
             "versions",
+            "legal_hold",
+            "legal_hold_reason",
+            "legal_hold_set_by",
+            "legal_hold_set_at",
+            "legal_hold_released_by",
+            "legal_hold_released_at",
         )
-        read_only_fields = ("deleted_at",)
+        read_only_fields = (
+            "deleted_at",
+            "legal_hold",
+            "legal_hold_reason",
+            "legal_hold_set_by",
+            "legal_hold_set_at",
+            "legal_hold_released_by",
+            "legal_hold_released_at",
+        )
         list_serializer_class = OwnedObjectListSerializer
 
 
@@ -3694,6 +3708,30 @@ class WorkflowSerializer(serializers.ModelSerializer[Workflow]):
         self.prune_triggers_and_actions()
 
         return instance
+
+
+class LegalHoldStatusSerializer(serializers.ModelSerializer):
+    """
+    Read-only representation of a document's administrator legal hold state,
+    returned by the dedicated legal-hold management endpoint.
+    """
+
+    document = serializers.IntegerField(source="id", read_only=True)
+    legal_hold_set_by = serializers.PrimaryKeyRelatedField(read_only=True)
+    legal_hold_released_by = serializers.PrimaryKeyRelatedField(read_only=True)
+
+    class Meta:
+        model = Document
+        fields = (
+            "document",
+            "legal_hold",
+            "legal_hold_reason",
+            "legal_hold_set_by",
+            "legal_hold_set_at",
+            "legal_hold_released_by",
+            "legal_hold_released_at",
+        )
+        read_only_fields = fields
 
 
 class TrashSerializer(SerializerWithPerms):
